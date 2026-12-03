@@ -422,9 +422,15 @@ def test_prompt_fields_are_present_in_output_models():
             model_fields = set(model.model_fields)
             aliases = {field.alias for field in model.model_fields.values() if field.alias}
             assert declared <= model_fields | aliases, f"{relative_path}: {class_name} has unmodelled fields"
+            prompt_types = {}
             for field_name, annotation in re.findall(
                 r"^    ([A-Za-z_][A-Za-z0-9_\[\]-]*):\s*([^=]+)", block, re.MULTILINE
             ):
+                prompt_types.setdefault(field_name, set()).add(_prompt_type_signature(annotation))
+            for field_name, signatures in prompt_types.items():
+                # Conditional prompt branches can request different members of the same model union.
+                signature = (next(iter(signatures)) if len(signatures) == 1
+                             else ("union", tuple(sorted(signatures, key=repr))))
                 field = next((
                     value for value in model.model_fields.values()
                     if value.alias == field_name or value.alias is None and value.validation_alias == field_name
@@ -432,7 +438,7 @@ def test_prompt_fields_are_present_in_output_models():
                 if field is None:
                     field = model.model_fields.get(field_name)
                 assert field is not None, f"{relative_path}: {class_name} field {field_name} is missing"
-                assert _prompt_type_signature(annotation) == _model_type_signature(field.annotation), (
+                assert signature == _model_type_signature(field.annotation), (
                     f"{relative_path}: {class_name}.{field_name} type drift"
                 )
 

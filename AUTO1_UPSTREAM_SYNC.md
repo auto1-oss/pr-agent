@@ -6,7 +6,7 @@ The fork integrates upstream main `e34269a5` into AUTO1 main `568fd3ef`. Across 
 
 The fork merges `The-PR-Agent/pr-agent` main at `0fe355ac46d3ed39cb6c35457818c4f79f053d01` into `auto1-oss/pr-agent`, based on fork main `139a11a7`. This includes 798 upstream commits since `4a26c38d`, moving the package from 0.41.0 to 0.47.0 plus subsequent main-branch fixes. Both repositories use `OPS-25323-pr-agent-upstream-sync`.
 
-## Incoming changes and AUTO1 impact
+### Incoming changes and AUTO1 impact
 
 | Area | Incoming behavior | AUTO1 effect and integration |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ The fork merges `The-PR-Agent/pr-agent` main at `0fe355ac46d3ed39cb6c35457818c4f
 | Logging and operations | Safe structured logging, credential-process error redaction, webhook authentication/body limits, optional OpenTelemetry and output sinks. | Update the ECS logging overlay so it preserves these logging fixes and avoids a configuration import cycle. Existing ECS field names and repository-context metadata remain available. Telemetry and new output sinks remain disabled. Terraform and deployed resources are unchanged. |
 | Other providers and documentation | Extensive GitLab, Bitbucket, Gitea, Azure, local/CLI and Mosaico improvements; documentation migrates to Docusaurus. | Imported with upstream. AUTO1 continues to use its GitHub App deployment. Package documentation tests validate the new shipped help files. |
 
-## Validation
+### Validation
 
 Persistent finding tracking is enabled upstream. AUTO1 filtering now contributes to its dropped-finding guard: a run that suppresses findings cannot mark previously active findings as resolved merely because they disappeared from the displayed list.
 
@@ -36,6 +36,6 @@ The documentation build is blocked at dependency installation: AUTO1's npm regis
 
 Image-build follow-up must confirm registry access for `uv` and the Python 3.14 logging dependency. The ECS formatter, record conversion, and JSON sink are unchanged from the settings repository's original base; local logging checks pass, but live ECS output has not been checked. Exact Anthropic token counting now uses the configured gateway and falls back to estimation on errors; an unresponsive count endpoint can wait for the configured AI timeout (600 seconds). Gateway support has not been verified.
 
-## Local patch reconciliation
+### Local patch reconciliation
 
 Upstream now supplies Mermaid label sanitization, omitted hunk-size parsing, and the local diff cache. Reflection-failure suppression uses configuration instead of a fork-only implementation. Remaining customizations are tracked in [AUTO1_PATCHES.md](AUTO1_PATCHES.md).

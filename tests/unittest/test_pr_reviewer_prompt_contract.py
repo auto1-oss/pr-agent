@@ -146,7 +146,7 @@ def test_pr_review_prompt_asks_for_a_confidence_only_when_filtering(monkeypatch,
 
     rendered = environment.from_string(get_settings().pr_review_prompt.system).render(reviewer.vars)
 
-    assert ("An integer from 0 to 10" in rendered) is asks_for_confidence
+    assert ("confidence: int" in rendered) is asks_for_confidence
     assert ("confidence: 8" in rendered) is asks_for_confidence
     assert "Below 50" not in rendered
 
