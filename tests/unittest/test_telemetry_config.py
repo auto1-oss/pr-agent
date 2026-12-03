@@ -25,7 +25,11 @@ SETTINGS_DIR = Path(pr_agent.__file__).parent / "settings"
 
 
 @pytest.fixture(autouse=True)
-def _reset_telemetry():
+def _reset_telemetry(monkeypatch):
+    # Track both keys so config's direct environment writes are restored too.
+    for key in ("PROMETHEUS_MULTIPROC_DIR", "prometheus_multiproc_dir"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     clear_telemetry_caches()
     yield
     clear_telemetry_caches()
@@ -69,6 +73,20 @@ def test_disabled_by_default_returns_inert_config(monkeypatch):
     assert config.otlp_headers is None
 
 
+@pytest.mark.parametrize("value", ["FALSE", "False ", "no", "off", "0"])
+def test_string_false_is_enabled_keeps_telemetry_off(monkeypatch, value):
+    _use_settings(monkeypatch, {**VALID_ENABLED_SETTINGS, "OTEL.IS_ENABLED": value})
+
+    assert get_otel_config().is_enabled is False
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "yes", "on"])
+def test_string_true_is_enabled_turns_telemetry_on(monkeypatch, value):
+    _use_settings(monkeypatch, {**VALID_ENABLED_SETTINGS, "OTEL.IS_ENABLED": value})
+
+    assert get_otel_config().is_enabled is True
+
+
 def test_enabled_with_valid_console_settings(monkeypatch):
     _use_settings(monkeypatch, dict(VALID_ENABLED_SETTINGS))
 
@@ -81,11 +99,64 @@ def test_enabled_with_valid_console_settings(monkeypatch):
     assert config.service_version == get_version()
 
 
+@pytest.mark.parametrize("raw_exporter_type,expected", [
+    (" Console ", ExporterType.CONSOLE),
+    ("OTLP", ExporterType.OTLP),
+    ("Prometheus", ExporterType.PROMETHEUS),
+])
+def test_exporter_type_ignores_case_and_surrounding_whitespace(monkeypatch, raw_exporter_type, expected):
+    """A capitalised or padded type selects the same exporter as its lower-case form.
+
+    OTLP still needs an endpoint. The lower-case form fails closed without one,
+    so the capitalised form is given the same endpoint and must come back as
+    ``otlp`` rather than being rejected first.
+    """
+    settings = {**VALID_ENABLED_SETTINGS, "OTEL.EXPORTER_TYPE": raw_exporter_type}
+    if expected == ExporterType.OTLP:
+        settings["OTEL.OTLP_ENDPOINT"] = "http://collector:4318"
+    _use_settings(monkeypatch, settings)
+
+    config = get_otel_config()
+
+    assert config.is_enabled is True
+    assert config.exporter_type == expected
+
+
+def test_capitalised_otlp_without_endpoint_fails_closed(monkeypatch):
+    """``OTLP`` is the otlp exporter, so a missing endpoint fails closed instead of raising."""
+    _use_settings(monkeypatch, {**VALID_ENABLED_SETTINGS, "OTEL.EXPORTER_TYPE": "OTLP"})
+
+    with capture_loguru(level="WARNING") as captured:
+        config = get_otel_config()
+
+    assert config.is_enabled is False
+    assert config.exporter_type is None
+    assert "OTEL.OTLP_ENDPOINT is not configured" in "\n".join(captured)
+
+
+def test_missing_exporter_type_is_not_treated_as_none(monkeypatch):
+    """A missing type stays missing. It must not fold into the valid type ``none``."""
+    _use_settings(monkeypatch, {
+        "OTEL.IS_ENABLED": True,
+        "OTEL.SERVICE_NAME": "pr-agent",
+        "OTEL.ENVIRONMENT": "development",
+    })
+
+    with capture_loguru(level="WARNING") as captured:
+        config = get_otel_config()
+
+    assert config.is_enabled is False
+    assert config.exporter_type is None
+    assert "missing required configuration" in "\n".join(captured)
+
+
 @pytest.mark.parametrize("settings", [
     {**VALID_ENABLED_SETTINGS, "OTEL.EXPORTER_TYPE": "bogus"},
     # Validation order guarantee: the bad type must surface even when the config
     # would anyway fall back for missing fields.
     {"OTEL.IS_ENABLED": True, "OTEL.EXPORTER_TYPE": "bogus"},
+    # Folded before the closed-set check, so the reported value is the normalised one.
+    {**VALID_ENABLED_SETTINGS, "OTEL.EXPORTER_TYPE": " Bogus "},
 ])
 def test_invalid_exporter_type_raises_value_error(monkeypatch, settings):
     _use_settings(monkeypatch, settings)
@@ -144,8 +215,15 @@ def test_otlp_timeout_defaults_and_reads_setting(monkeypatch):
     assert get_otel_config().otlp_timeout == 10
 
 
-def test_prometheus_settings_provision_state_dir(monkeypatch, tmp_path):
+@pytest.mark.parametrize("signal_name,signal_value", [
+    (None, None),
+    ("PROMETHEUS_MULTIPROC_DIR", "other-path"), ("prometheus_multiproc_dir", "other-path"),
+    ("PROMETHEUS_MULTIPROC_DIR", ""), ("prometheus_multiproc_dir", ""),
+])
+def test_prometheus_settings_only_provision_signaled_state(monkeypatch, tmp_path, signal_name, signal_value):
     state_dir = tmp_path / "prometheus-state"
+    if signal_name is not None:
+        monkeypatch.setenv(signal_name, signal_value)
     _use_settings(monkeypatch, {
         **VALID_ENABLED_SETTINGS,
         "OTEL.EXPORTER_TYPE": "prometheus",
@@ -156,9 +234,37 @@ def test_prometheus_settings_provision_state_dir(monkeypatch, tmp_path):
 
     assert config.is_enabled is True
     assert config.exporter_type == ExporterType.PROMETHEUS
-    assert config.prometheus_multiproc_dir == str(state_dir)
-    assert os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(state_dir)
-    assert state_dir.is_dir(), "the multiprocess state dir must be created eagerly"
+    if signal_name is None:
+        assert config.prometheus_multiproc_dir is None
+        assert not state_dir.exists()
+        assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+        assert "prometheus_multiproc_dir" not in os.environ
+    else:
+        assert config.prometheus_multiproc_dir == str(state_dir)
+        assert os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(state_dir)
+        assert state_dir.is_dir(), "explicit multiprocess mode must provision the configured path"
+
+
+def test_prometheus_tracer_does_not_activate_multiprocess_mode(monkeypatch, tmp_path):
+    from pr_agent.telemetry.registry import provider_registry
+    from pr_agent.telemetry.tracer import get_tracer
+
+    state_dir = tmp_path / "tracer-state"
+    _use_settings(monkeypatch, {
+        **VALID_ENABLED_SETTINGS,
+        "OTEL.EXPORTER_TYPE": "prometheus",
+        "OTEL.PROMETHEUS_MULTIPROC_DIR": str(state_dir),
+    })
+    try:
+        with capture_loguru(level="WARNING") as captured:
+            get_tracer()
+        assert len(provider_registry) == 1
+        assert any("metrics only" in message for message in captured)
+        assert not state_dir.exists()
+        assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+        assert "prometheus_multiproc_dir" not in os.environ
+    finally:
+        provider_registry.shutdown_all()
 
 
 def test_prometheus_without_endpoint_is_not_fail_closed(monkeypatch):

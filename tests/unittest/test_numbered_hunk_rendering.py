@@ -1,6 +1,6 @@
 import pytest
 
-from pr_agent.algo.git_patch_processing import decouple_and_convert_to_hunks_with_lines_numbers
+from pr_agent.algo.git_patch_processing import decouple_and_convert_to_hunks_with_lines_numbers, handle_patch_deletions
 from pr_agent.algo.types import FilePatchInfo
 
 
@@ -34,7 +34,7 @@ def test_multi_hunk_rendering_preserves_spacing_and_line_numbers(with_file):
         "20 +added  "
     )
     if with_file:
-        expected = "\n\n## File: 'example.py'\n" + expected
+        expected = "\n\n## File: ' example.py '\n" + expected
 
     assert decouple_and_convert_to_hunks_with_lines_numbers(patch, file) == expected
 
@@ -54,6 +54,25 @@ def test_context_only_hunk_between_changes_preserves_separators():
     assert decouple_and_convert_to_hunks_with_lines_numbers(patch, None) == expected
 
 
+@pytest.mark.parametrize("suffix", [
+    "",
+    "@@@ -9 -9 +9 @@@\n-ignored\n+ignored\n",
+    "@@ -9,0 +9,0 @@ empty\n",
+])
+@pytest.mark.parametrize(("hunk", "rendered"), [
+    (
+        "@@ -1 +1 @@\n-old\t\n+new  \n",
+        "\n@@ -1 +1 @@\n__new hunk__\n1 +new  \n__old hunk__\n-old\t",
+    ),
+    (
+        "@@ -1 +0,0 @@\n-old\t\n",
+        "\n@@ -1 +0,0 @@\n__new hunk__\n__old hunk__\n-old\t",
+    ),
+])
+def test_last_populated_hunk_survives_invalid_or_empty_trailing_hunks(suffix, hunk, rendered):
+    assert decouple_and_convert_to_hunks_with_lines_numbers(hunk + suffix, None) == rendered
+
+
 @pytest.mark.parametrize("hunk_count", [1, 128])
 def test_many_hunks_preserve_complete_output(hunk_count):
     patch_parts = []
@@ -69,3 +88,37 @@ def test_many_hunks_preserve_complete_output(hunk_count):
     assert decouple_and_convert_to_hunks_with_lines_numbers("".join(patch_parts), None) == (
         "".join(expected_parts).rstrip()
     )
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\f", "\x85"])
+def test_line_separators_inside_a_line_do_not_shift_line_numbers(separator):
+    patch = (
+        "@@ -1,2 +1,2 @@\n"
+        f" const sep = 'x{separator}y';\n"
+        "-const b = 2;\n"
+        "+const b = 3;\n"
+    )
+    expected = (
+        "\n@@ -1,2 +1,2 @@\n"
+        "__new hunk__\n"
+        f"1  const sep = 'x{separator}y';\n"
+        "2 +const b = 3;\n"
+        "__old hunk__\n"
+        f" const sep = 'x{separator}y';\n"
+        "-const b = 2;"
+    )
+
+    assert decouple_and_convert_to_hunks_with_lines_numbers(patch, None) == expected
+
+
+@pytest.mark.parametrize("separator", [" ", "\f", "\x85"])
+def test_line_separators_survive_deletion_handling(separator):
+    patch = (
+        "@@ -1,2 +1,2 @@\n"
+        f" const sep = 'x{separator}y';\n"
+        "-const b = 2;\n"
+        "+const b = 3;\n"
+    )
+    handled = handle_patch_deletions(patch, "old", "new", "a.js")
+
+    assert "2 +const b = 3;" in decouple_and_convert_to_hunks_with_lines_numbers(handled, None)

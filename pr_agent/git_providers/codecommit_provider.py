@@ -2,12 +2,12 @@ import re
 from collections import Counter
 from datetime import datetime
 from types import SimpleNamespace
-from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 from pr_agent.algo.file_filter import filter_ignored
-from pr_agent.algo.language_handler import build_language_file_matcher, is_valid_file
+from pr_agent.algo.git_patch_processing import count_patch_lines
+from pr_agent.algo.language_handler import is_valid_file
 from pr_agent.algo.review_finding_state import split_review_state_marker
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 from pr_agent.git_providers.codecommit_client import CodeCommitClient
@@ -18,9 +18,13 @@ from ..algo.comment_identity import (
     comment_matches_identity,
 )
 from ..algo.utils import load_large_diff
-from ..config_loader import get_settings
 from ..log import get_logger
-from .git_provider import GitProvider, cache_languages
+from .git_provider import GitProvider, cache_languages, format_persistent_update_header
+
+# UpdatePullRequestDescription rejects a description longer than this.
+MAX_PR_DESCRIPTION_CODECOMMIT_LENGTH = 10240
+# UpdatePullRequestTitle rejects a title longer than this (API length constraint).
+MAX_PR_TITLE_CODECOMMIT_LENGTH = 150
 
 
 class PullRequestCCMimic:
@@ -28,7 +32,7 @@ class PullRequestCCMimic:
     This class mimics the PullRequest class from the PyGithub library for the CodeCommitProvider.
     """
 
-    def __init__(self, title: str, diff_files: List[FilePatchInfo], targets=None):
+    def __init__(self, title: str, diff_files: list[FilePatchInfo], targets=None):
         self.title = title
         self.diff_files = diff_files
         self.targets = targets or []
@@ -51,17 +55,17 @@ class CodeCommitFile:
         b_path: str,
         b_blob_id: str,
         edit_type: EDIT_TYPE,
-        repository_name: Optional[str] = None,
-        source_commit: Optional[str] = None,
-        destination_commit: Optional[str] = None,
-        comparison_base_commit: Optional[str] = None,
+        repository_name: str | None = None,
+        source_commit: str | None = None,
+        destination_commit: str | None = None,
+        comparison_base_commit: str | None = None,
     ):
         self.a_path = a_path
         self.a_blob_id = a_blob_id
         self.b_path = b_path
         self.b_blob_id = b_blob_id
         self.edit_type: EDIT_TYPE = edit_type
-        self.filename = b_path if b_path else a_path
+        self.filename = b_path or a_path
         self.repository_name = repository_name
         self.source_commit = source_commit
         self.destination_commit = destination_commit
@@ -87,7 +91,7 @@ class CodeCommitProvider(GitProvider):
 
     max_comment_length = 10240 - len("...")
 
-    def __init__(self, pr_url: Optional[str] = None, incremental: Optional[bool] = False):
+    def __init__(self, pr_url: str | None = None, incremental: bool | None = False):
         self.codecommit_client = CodeCommitClient()
         self.aws_client = None
         self.repo_name = None
@@ -99,16 +103,14 @@ class CodeCommitProvider(GitProvider):
         if pr_url:
             self.set_pr(pr_url)
 
-    def provider_name(self):
-        return "CodeCommit"
-
     def is_supported(self, capability: str) -> bool:
         if capability in [
-            "create_inline_comment",
-            "publish_inline_comments",
             "get_labels",
             "gfm_markdown",
             "markdown_backslash_escapes",
+            "head_ci_status",
+            "head_staleness",
+            "author_human_check",
         ]:
             return False
         return True
@@ -130,28 +132,29 @@ class CodeCommitProvider(GitProvider):
 
     def get_files(self) -> list[CodeCommitFile]:
         # bring files from CodeCommit only once
-        if self.git_files:
+        if self.git_files is not None:
             return self.git_files
 
-        self.git_files = []
+        git_files = []
         for target in self._get_target_contexts():
             differences = self.codecommit_client.get_differences(
                 target["repository_name"], target["comparison_base_commit"], target["source_commit"]
             )
-            for item in differences:
-                self.git_files.append(
-                    CodeCommitFile(
-                        item.before_blob_path,
-                        item.before_blob_id,
-                        item.after_blob_path,
-                        item.after_blob_id,
-                        CodeCommitProvider._get_edit_type(item.change_type),
-                        repository_name=target["repository_name"],
-                        source_commit=target["source_commit"],
-                        destination_commit=target["destination_commit"],
-                        comparison_base_commit=target["comparison_base_commit"],
-                    )
+            git_files.extend(
+                CodeCommitFile(
+                    item.before_blob_path,
+                    item.before_blob_id,
+                    item.after_blob_path,
+                    item.after_blob_id,
+                    CodeCommitProvider._get_edit_type(item.change_type),
+                    repository_name=target["repository_name"],
+                    source_commit=target["source_commit"],
+                    destination_commit=target["destination_commit"],
+                    comparison_base_commit=target["comparison_base_commit"],
                 )
+                for item in differences
+            )
+        self.git_files = git_files
         return self.git_files
 
     def get_diff_files(self) -> list[FilePatchInfo]:
@@ -208,10 +211,20 @@ class CodeCommitProvider(GitProvider):
                 else:
                     new_file_content_str = ""
             except UnicodeDecodeError as e:
-                get_logger().warning(f"Skipping non-UTF-8 file in CodeCommit diff: {diff_item.filename!r} ({e})")
+                get_logger().warning(f"Could not decode CodeCommit file: {diff_item.filename!r} ({e})")
+                diff_files.append(FilePatchInfo(
+                    base_file="",
+                    head_file="",
+                    patch="",
+                    filename=diff_item.filename,
+                    edit_type=diff_item.edit_type,
+                    old_filename=None if diff_item.a_path == diff_item.b_path else diff_item.a_path,
+                    content_fetch_failed=True,
+                ))
                 continue
 
             patch = load_large_diff(patch_filename, new_file_content_str, original_file_content_str)
+            num_plus_lines, num_minus_lines = count_patch_lines(patch)
 
             # Store the diffs as a list of FilePatchInfo objects
             info = FilePatchInfo(
@@ -219,6 +232,8 @@ class CodeCommitProvider(GitProvider):
                 new_file_content_str,
                 patch,
                 diff_item.filename,
+                num_plus_lines=num_plus_lines,
+                num_minus_lines=num_minus_lines,
                 edit_type=diff_item.edit_type,
                 old_filename=None
                 if diff_item.a_path == diff_item.b_path
@@ -231,11 +246,22 @@ class CodeCommitProvider(GitProvider):
         return self.diff_files
 
     def publish_description(self, pr_title: str, pr_body: str):
+        # UpdatePullRequestDescription rejects a description over 10,240 characters, and the
+        # newline doubling below can push a long description over it. Cap what CodeCommit
+        # receives, after the doubling.
+        # UpdatePullRequestTitle similarly rejects a title over 150 characters. The
+        # client sends the title first, so an overlong AI title would fail the
+        # whole publish, including a body that already fits.
+        pr_body = self.limit_description_characters(
+            CodeCommitProvider._add_additional_newlines(pr_body), MAX_PR_DESCRIPTION_CODECOMMIT_LENGTH
+        )
+        if pr_title is not None:
+            pr_title = self.limit_title_characters(pr_title, MAX_PR_TITLE_CODECOMMIT_LENGTH)
         try:
             self.codecommit_client.publish_description(
                 pr_number=self.pr_num,
                 pr_title=pr_title,
-                pr_body=CodeCommitProvider._add_additional_newlines(pr_body),
+                pr_body=pr_body,
             )
         except Exception as e:
             raise ValueError(f"CodeCommit Cannot publish description for PR: {self.pr_num}") from e
@@ -263,13 +289,18 @@ class CodeCommitProvider(GitProvider):
                                    final_update_message=True,
                                    as_thread: bool = False,
                                    identity_marker: str | None = None,
-                                   legacy_initial_header: str | None = None):
+                                   legacy_initial_header: str | None = None,
+                                   require_agent_authorship: bool = False):
         if as_thread:
             get_logger().debug("CodeCommit does not support threaded persistent comments; publishing as a PR comment")
 
-        if not identity_marker:
+        legacy_header_update = (
+            not identity_marker and not update_header and bool(legacy_initial_header)
+        )
+        if (not identity_marker and not legacy_header_update) or require_agent_authorship:
             get_logger().debug(
-                "CodeCommit persistent comment updates require a stable identity marker; publishing a new comment"
+                "CodeCommit cannot safely update this persistent comment without a stable identity; "
+                "publishing a new comment"
             )
             return self.publish_comment(pr_comment)
 
@@ -282,7 +313,11 @@ class CodeCommitProvider(GitProvider):
             )
             return self.publish_comment(persistent_comment)
 
-        identifiers = [identity_marker, legacy_initial_header]
+        identifiers = (
+            [identity_marker, legacy_initial_header]
+            if identity_marker
+            else [initial_header, legacy_initial_header]
+        )
         used_comment_ids = set()
         published_comments = []
         target_contexts = self._get_target_contexts()
@@ -338,6 +373,8 @@ class CodeCommitProvider(GitProvider):
                 get_logger().warning(
                     f"Skipping code suggestion #{counter}: "
                     f"Each suggestion must have 'body', 'relevant_file', 'relevant_lines_start' keys")
+                continue
+            if not self._is_valid_code_suggestion(suggestion):
                 continue
 
             publishable_count += 1
@@ -409,9 +446,6 @@ class CodeCommitProvider(GitProvider):
     def publish_inline_comments(self, comments: list[dict]):
         raise NotImplementedError("CodeCommit provider does not support publishing inline comments yet")
 
-    def get_title(self):
-        return self.pr.title
-
     def get_pr_id(self):
         """
         Returns the PR ID in the format: "repo_name/pr_number".
@@ -421,24 +455,23 @@ class CodeCommitProvider(GitProvider):
         try:
             pr_id = f"{self.repo_name}/{self.pr_num}"
             return pr_id
-        except:
+        except AttributeError:
             return ""
+
+    def get_pr_identity(self) -> dict:
+        head_sha = getattr(self.pr, "source_commit", "") if self.pr is not None else ""
+        return {
+            "url": self.get_pr_url() or "",
+            "provider": "codecommit",
+            "repo": self.repo_name or "",
+            "number": self.pr_num if self.pr_num is not None else "",
+            "head_sha": head_sha if isinstance(head_sha, str) else "",
+        }
 
     @cache_languages
     def get_languages(self):
         """Return recognized language percentages for diff prioritization."""
-        language_map = get_settings().get("language_extension_map_org", {}) or {}
-        get_language = build_language_file_matcher(language_map)
-        language_counts = Counter()
-        for file in self.get_files():
-            if not file.filename:
-                continue
-            language = get_language(file.filename)
-            if language:
-                language_counts[language] += 1
-
-        total = sum(language_counts.values()) or 1
-        return {language: count / total * 100 for language, count in language_counts.items()}
+        return self._language_percentages(file.filename for file in self.get_files())
 
     def get_pr_branch(self):
         return self.pr.source_branch
@@ -472,7 +505,7 @@ class CodeCommitProvider(GitProvider):
             target["repository_name"], settings_filename, target["destination_commit"], optional=True
         )
 
-    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> Optional[int]:
+    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> int | None:
         get_logger().info("CodeCommit provider does not support eyes reaction yet")
         return None
 
@@ -481,7 +514,7 @@ class CodeCommitProvider(GitProvider):
         return True
 
     @staticmethod
-    def _parse_pr_url(pr_url: str) -> Tuple[str, int]:
+    def _parse_pr_url(pr_url: str) -> tuple[str, int]:
         """
         Parse the CodeCommit PR URL and return the repository name and PR number.
 
@@ -639,7 +672,7 @@ class CodeCommitProvider(GitProvider):
         comments: list,
         target: dict,
         identifiers: list,
-        identity_marker: str,
+        identity_marker: str | None,
         used_comment_ids: set,
         allow_destination_fallback: bool,
         allow_repository_fallback: bool,
@@ -666,7 +699,7 @@ class CodeCommitProvider(GitProvider):
     def _find_persistent_comment(
         comments: list,
         identifiers: list,
-        identity_marker: str,
+        identity_marker: str | None,
         used_comment_ids: set,
         target_matcher,
     ):
@@ -714,7 +747,7 @@ class CodeCommitProvider(GitProvider):
         if not update_header:
             return pr_comment
 
-        update_message = f"#### ({name.capitalize()} updated until commit {target['source_commit']})\n"
+        update_message = format_persistent_update_header(name, target["source_commit"])
         updated_anchor = f"{identity_marker}\n\n{update_message}"
         return pr_comment.replace(identity_marker, updated_anchor, 1)
 

@@ -1,11 +1,11 @@
-"""Focused unit tests for the pinecone backend of the similar issue tool."""
+"""Focused unit tests for the pinecone backend of the similar issue command."""
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-import pr_agent.tools.pr_similar_issue as psi
+import pr_agent.commands.pr_similar_issue as psi
 
 
 class SettingsStub:
@@ -24,36 +24,6 @@ class SettingsStub:
         region = "us-east-1"
 
 
-class _PandasSeries(list):
-    @property
-    def values(self):
-        return list(self)
-
-    def to_list(self):
-        return list(self)
-
-
-class _PandasDataFrame:
-    def __init__(self, records):
-        self._records = list(records)
-        self._overrides = {}
-
-    def __getitem__(self, column):
-        if column in self._overrides:
-            return _PandasSeries(self._overrides[column])
-        return _PandasSeries([row[column] for row in self._records])
-
-    def __setitem__(self, column, values):
-        self._overrides[column] = list(values)
-
-    def to_dict(self, orient="records"):
-        rows = [dict(record) for record in self._records]
-        for column, values in self._overrides.items():
-            for row, value in zip(rows, values, strict=True):
-                row[column] = value
-        return rows
-
-
 def _make_issue(number):
     return SimpleNamespace(
         pull_request=False,
@@ -66,23 +36,19 @@ def _make_issue(number):
     )
 
 
-def _make_tool(pc):
-    tool = psi.PRSimilarIssue.__new__(psi.PRSimilarIssue)
-    tool.pc = pc
-    tool.pc_spec = None
-    tool.index_name = "codium-ai-pr-agent-issues"
-    tool.max_issues_to_scan = 100
-    tool.token_handler = SimpleNamespace(count_tokens=lambda text: 1)
-    tool.pinecone_index = None
-    return tool
+def _make_command(pc):
+    command = psi.PRSimilarIssue.__new__(psi.PRSimilarIssue)
+    command.pc = pc
+    command.pc_spec = None
+    command.index_name = "codium-ai-pr-agent-issues"
+    command.max_issues_to_scan = 100
+    command.pinecone_index = None
+    return command
 
 
 def _stub_embeddings(monkeypatch):
-    monkeypatch.setitem(sys.modules, "pandas",
-                        SimpleNamespace(DataFrame=_PandasDataFrame))
     embedding = [0.5, 0.5]
     monkeypatch.setattr(psi, "get_settings", lambda: SettingsStub)
-    monkeypatch.setattr(psi, "get_max_tokens", lambda model: 8192)
     monkeypatch.setattr(psi, "_embed_with_fallback",
                         lambda texts: [embedding for _ in texts])
     monkeypatch.setattr(psi.time, "sleep", lambda seconds: None)
@@ -98,12 +64,12 @@ def test_pinecone_indexes_exactly_max_issues(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
-    tool.max_issues_to_scan = 3
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command.max_issues_to_scan = 3
     _stub_embeddings(monkeypatch)
 
     issues = [_make_issue(number) for number in range(1, 6)]
-    tool._update_index_with_issues(issues, "example-repo", pinecone_namespace="ns", upsert=True)
+    command._update_index_with_issues(issues, "example-repo", pinecone_namespace="ns", upsert=True)
 
     issue_ids = [
         vector[0] for vector in saved_vectors
@@ -123,22 +89,21 @@ def test_pinecone_oversized_issues_do_not_burn_the_scan_budget(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
-    tool.max_issues_to_scan = 2
-    tool.token_handler = SimpleNamespace(count_tokens=lambda text: 10 ** 6)
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command.max_issues_to_scan = 2
     _stub_embeddings(monkeypatch)
 
     oversized = SimpleNamespace(
         pull_request=False,
         title="Oversized",
-        body="x" * 9000,
+        body="🧪" * 4000,
         number=1,
         user=SimpleNamespace(login="user"),
         created_at="2020-01-01",
         get_comments=lambda: [],
     )
     issues = [oversized, _make_issue(2), _make_issue(3), _make_issue(4)]
-    tool._update_index_with_issues(issues, "example-repo", pinecone_namespace="ns", upsert=True)
+    command._update_index_with_issues(issues, "example-repo", pinecone_namespace="ns", upsert=True)
 
     issue_ids = [
         vector[0] for vector in saved_vectors
@@ -151,7 +116,7 @@ def test_pinecone_namespace_does_not_collapse_repo_separators():
     assert psi._pinecone_namespace("foo/bar-baz") != psi._pinecone_namespace("foo-bar/baz")
 
 
-def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
+def test_pinecone_upsert_preserves_records_and_batch_options(monkeypatch):
     upsert_calls = []
     pinecone_namespace = psi._pinecone_namespace("Example/Repo")
 
@@ -162,11 +127,23 @@ def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
+    monkeypatch.setattr(SettingsStub.pr_similar_issue, "skip_comments", False)
+    comment = "This comment has enough words to be included in the index."
+    issue = _make_issue(7)
+    issue.get_comments = lambda: [SimpleNamespace(body=None), SimpleNamespace(body=comment)]
+    texts = []
+    embeddings = [[float(i), 0.5] for i in range(4)]
 
-    tool._update_index_with_issues(
-        [_make_issue(7)],
+    def embed(inputs):
+        texts.extend(inputs)
+        return embeddings
+
+    monkeypatch.setattr(psi, "_embed_with_fallback", embed)
+
+    command._update_index_with_issues(
+        [issue, _make_issue(8)],
         "example-repo",
         pinecone_namespace=pinecone_namespace,
         upsert=True,
@@ -175,21 +152,46 @@ def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
     assert upsert_calls[0]["namespace"] == pinecone_namespace
     assert upsert_calls[0]["batch_size"] == 100
     assert upsert_calls[0]["max_concurrency"] == 10
-    assert [vector[0] for vector in upsert_calls[0]["vectors"]] == ["issue_7.issue"]
-    assert [vector[0] for vector in upsert_calls[1]["vectors"]] == [
-        "example_issue_example-repo"
+    assert texts == [
+        'Issue Header: "Issue 7"\n\nIssue Body:\nBody', comment,
+        'Issue Header: "Issue 8"\n\nIssue Body:\nBody', "example_issue",
+    ]
+    metadata = dict(repo="example-repo", username="user", created_at="2020-01-01", level="issue")
+    assert upsert_calls[0]["vectors"] == [
+        ("issue_7.issue", embeddings[0], metadata),
+        ("issue_7.comment_1", embeddings[1], {**metadata, "level": "comment"}),
+        ("issue_8.issue", embeddings[2], metadata),
+    ]
+    assert upsert_calls[1]["vectors"] == [
+        ("example_issue_example-repo", embeddings[3], dict(
+            repo="example-repo", username="@codium", created_at="01-01-1970 00:00:00.00000", level="issue",
+        )),
     ]
     assert "batch_size" not in upsert_calls[1]
 
 
-def test_pinecone_existing_index_fetches_from_repo_namespace(monkeypatch):
+@pytest.mark.parametrize("scan_limit, fail_lookup", [(0, False), (100, False), (101, False), (500, False), (101, True)])
+def test_pinecone_existing_index_fetches_in_bounded_repo_batches(monkeypatch, scan_limit, fail_lookup):
     fetches = []
+    scanned = []
+
+    def issue_pages():
+        pull_request = _make_issue(1000)
+        pull_request.pull_request = True
+        yield pull_request
+        for number in range(1, scan_limit + 2):
+            scanned.append(number)
+            yield _make_issue(number)
 
     class FakeIndex:
         def fetch(self, **kwargs):
             fetches.append(kwargs)
+            if not kwargs["ids"][0].startswith("example_issue_"):
+                assert len(scanned) == sum(len(call["ids"]) for call in fetches[1:])
+                if fail_lookup:
+                    raise RuntimeError("lookup failed")
             return SimpleNamespace(to_dict=lambda: {"vectors": {
-                kwargs["ids"][0]: {"metadata": {"repo": "example-repo"}},
+                id: {"metadata": {"repo": "example-repo"}} for id in reversed(kwargs["ids"])
             }})
 
     class FakePineconeClient:
@@ -211,7 +213,7 @@ def test_pinecone_existing_index_fetches_from_repo_namespace(monkeypatch):
             self.github_client = SimpleNamespace(
                 get_repo=lambda repo_name: SimpleNamespace(
                     full_name="Example/Repo",
-                    get_issues=lambda state: [_make_issue(7)],
+                    get_issues=lambda state: issue_pages(),
                 )
             )
 
@@ -226,22 +228,29 @@ def test_pinecone_existing_index_fetches_from_repo_namespace(monkeypatch):
     monkeypatch.setitem(sys.modules, "pinecone", fake_pinecone_module)
     monkeypatch.setattr(psi, "get_settings", lambda: SettingsStub)
     monkeypatch.setattr(psi, "get_git_provider", lambda: FakeProvider)
+    monkeypatch.setattr(SettingsStub.pr_similar_issue, "max_issues_to_scan", scan_limit)
+    monkeypatch.setattr(psi.PRSimilarIssue, "_update_index_with_issues",
+                        lambda *args, **kwargs: pytest.fail("lookup must not trigger an index write"))
 
-    tool = psi.PRSimilarIssue("https://github.com/Example/Repo/issues/1", ai_handler=None)
+    if fail_lookup:
+        with pytest.raises(RuntimeError, match="lookup failed"):
+            psi.PRSimilarIssue("https://github.com/Example/Repo/issues/1", ai_handler=None)
+        assert len(fetches) == 2
+        return
+
+    command = psi.PRSimilarIssue("https://github.com/Example/Repo/issues/1", ai_handler=None)
     pinecone_namespace = psi._pinecone_namespace("Example/Repo")
 
-    assert tool.repo_name_for_index == "example-repo"
-    assert tool.pinecone_namespace == pinecone_namespace
-    assert fetches == [
-        {
-            "ids": ["example_issue_example-repo"],
-            "namespace": pinecone_namespace,
-        },
-        {
-            "ids": ["issue_7.issue"],
-            "namespace": pinecone_namespace,
-        }
+    assert command.repo_name_for_index == "example-repo"
+    assert command.pinecone_namespace == pinecone_namespace
+    assert fetches[0] == {"ids": ["example_issue_example-repo"], "namespace": pinecone_namespace}
+    assert len(fetches) - 1 == (scan_limit + 99) // 100
+    assert all(0 < len(call["ids"]) <= 100 for call in fetches[1:])
+    assert all(call["namespace"] == pinecone_namespace for call in fetches)
+    assert [id for call in fetches[1:] for id in call["ids"]] == [
+        f"issue_{number}.issue" for number in range(1, scan_limit + 1)
     ]
+    assert scanned == list(range(1, scan_limit + 1))
 
 
 def test_pinecone_upsert_path_skips_index_creation(monkeypatch):
@@ -258,10 +267,10 @@ def test_pinecone_upsert_path_skips_index_creation(monkeypatch):
         Index=lambda name: FakeIndex(),
         create_index=lambda **kwargs: created.append(kwargs),
     )
-    tool = _make_tool(pc)
+    command = _make_command(pc)
     _stub_embeddings(monkeypatch)
 
-    tool._update_index_with_issues(
+    command._update_index_with_issues(
         [_make_issue(7)],
         "example-repo",
         pinecone_namespace=psi._pinecone_namespace("Example/Repo"),
@@ -281,7 +290,7 @@ def test_pinecone_upsert_response_errors_raise_before_sleep(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
     monkeypatch.setattr(psi.time, "sleep", lambda seconds: pytest.fail("should not sleep after upsert errors"))
     monkeypatch.setattr(
@@ -294,7 +303,7 @@ def test_pinecone_upsert_response_errors_raise_before_sleep(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="100"):
-        tool._update_index_with_issues(
+        command._update_index_with_issues(
             [_make_issue(7)],
             "example-repo",
             pinecone_namespace="ns",
@@ -312,11 +321,11 @@ def test_pinecone_upsert_response_dict_errors_raise(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
 
     with pytest.raises(RuntimeError, match="5"):
-        tool._update_index_with_issues(
+        command._update_index_with_issues(
             [_make_issue(7)],
             "example-repo",
             pinecone_namespace="ns",
@@ -332,11 +341,11 @@ def test_pinecone_upsert_failed_item_count_raises_without_has_errors(monkeypatch
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
 
     with pytest.raises(RuntimeError, match="3"):
-        tool._update_index_with_issues(
+        command._update_index_with_issues(
             [_make_issue(7)],
             "example-repo",
             pinecone_namespace="ns",
@@ -361,7 +370,7 @@ def test_pinecone_upsert_logs_batch_error_messages(monkeypatch):
         def delete(self, **kwargs):
             pass
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
     monkeypatch.setattr(
         psi,
@@ -373,7 +382,7 @@ def test_pinecone_upsert_logs_batch_error_messages(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="2"):
-        tool._update_index_with_issues(
+        command._update_index_with_issues(
             [_make_issue(7)],
             "example-repo",
             pinecone_namespace="ns",
@@ -409,11 +418,11 @@ def test_pinecone_upsert_waits_until_lsn_is_reconciled(monkeypatch):
                 is_reconciled=lambda target: lsn_reconciled >= target
             ))
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
     monkeypatch.setattr(psi.time, "sleep", lambda seconds: sleeps.append(seconds))
 
-    tool._update_index_with_issues(
+    command._update_index_with_issues(
         [_make_issue(7)],
         "example-repo",
         pinecone_namespace="ns",
@@ -492,10 +501,10 @@ def test_pinecone_create_index_path_builds_new_index_then_upserts(monkeypatch):
         Index=lambda name: FakeIndex(),
         create_index=lambda **kwargs: created.append(kwargs),
     )
-    tool = _make_tool(pc)
+    command = _make_command(pc)
     _stub_embeddings(monkeypatch)
 
-    tool._update_index_with_issues(
+    command._update_index_with_issues(
         [_make_issue(7)],
         "example-repo",
         pinecone_namespace=psi._pinecone_namespace("Example/Repo"),
@@ -504,14 +513,14 @@ def test_pinecone_create_index_path_builds_new_index_then_upserts(monkeypatch):
 
     assert len(created) == 1
     kwargs = created[0]
-    assert kwargs["name"] == tool.index_name
+    assert kwargs["name"] == command.index_name
     assert kwargs["dimension"] == 2
     assert kwargs["metric"] == "cosine"
     assert kwargs["timeout"] == 120
     assert upserted, "expected the upsert to run after index creation"
 
 
-def test_pinecone_interrupted_ingest_without_sentinel_reingests_full(monkeypatch):
+def test_pinecone_interrupted_ingest_without_sentinel_reingests_full(monkeypatch, github_issue_pages):
     """Re-run the full ingest when an interrupted run left no sentinel.
 
     The sentinel is the last row written, so an index holding the newest issues without a
@@ -553,7 +562,7 @@ def test_pinecone_interrupted_ingest_without_sentinel_reingests_full(monkeypatch
             self.github_client = SimpleNamespace(
                 get_repo=lambda repo_name: SimpleNamespace(
                     full_name="Example/Repo",
-                    get_issues=lambda state: [_make_issue(3), _make_issue(2), _make_issue(1)],
+                    get_issues=lambda state: github_issue_pages((3, 2, 1)),
                 )
             )
 
@@ -599,11 +608,11 @@ def test_pinecone_failed_issue_batch_skips_sentinel_upsert(monkeypatch):
         def delete(self, **kwargs):
             deletes.append(kwargs["ids"])
 
-    tool = _make_tool(SimpleNamespace(Index=lambda name: FakeIndex()))
+    command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
 
     with pytest.raises(RuntimeError):
-        tool._update_index_with_issues(
+        command._update_index_with_issues(
             [_make_issue(7)],
             "example-repo",
             pinecone_namespace="ns",
@@ -619,7 +628,7 @@ def test_pinecone_failed_issue_batch_skips_sentinel_upsert(monkeypatch):
     )
 
 
-def test_pinecone_incremental_backfills_an_older_index_gap(monkeypatch):
+def test_pinecone_incremental_backfills_an_older_index_gap(monkeypatch, github_issue_pages):
     """Keep scanning past indexed issues and backfill an older missing issue.
 
     With the sentinel and the newest issue already indexed, a deleted older issue sits
@@ -628,16 +637,17 @@ def test_pinecone_incremental_backfills_an_older_index_gap(monkeypatch):
     """
     store = {
         "issue_5.issue": "example-repo",
+        "issue_3.issue": "other-repo",
+        "issue_2.issue": "example-repo",
         "example_issue_example-repo": "example-repo",
     }
     upserted = []
 
     class FakeIndex:
         def fetch(self, **kwargs):
-            id = kwargs["ids"][0]
             return SimpleNamespace(to_dict=lambda: {
-                "vectors": {"id": {"metadata": {"repo": "example-repo"}}}
-                if id in store else {}
+                "vectors": {id: {"metadata": {"repo": store[id]}}
+                            for id in reversed(kwargs["ids"]) if id in store}
             })
 
         def upsert(self, **kwargs):
@@ -668,7 +678,7 @@ def test_pinecone_incremental_backfills_an_older_index_gap(monkeypatch):
             self.github_client = SimpleNamespace(
                 get_repo=lambda repo_name: SimpleNamespace(
                     full_name="Example/Repo",
-                    get_issues=lambda state: [_make_issue(5), _make_issue(4)],
+                    get_issues=lambda state: github_issue_pages((5, 4, 3, 2)),
                 )
             )
 
@@ -688,13 +698,13 @@ def test_pinecone_incremental_backfills_an_older_index_gap(monkeypatch):
 
     assert "issue_4.issue" in store
     assert store["example_issue_example-repo"] == "example-repo"
-    issue_ids = {
+    issue_ids = [
         vector[0]
         for call in upserted
         for vector in call
         if vector[0] != "example_issue_example-repo"
-    }
-    assert issue_ids == {"issue_4.issue"}
+    ]
+    assert issue_ids == ["issue_4.issue", "issue_3.issue"]
 
 
 def test_pinecone_failed_incremental_write_triggers_full_reingest(monkeypatch):
@@ -713,10 +723,9 @@ def test_pinecone_failed_incremental_write_triggers_full_reingest(monkeypatch):
 
     class FakeIndex:
         def fetch(self, **kwargs):
-            id = kwargs["ids"][0]
             return SimpleNamespace(to_dict=lambda: {
-                "vectors": {"id": {"metadata": {"repo": "example-repo"}}}
-                if id in store else {}
+                "vectors": {id: {"metadata": {"repo": store[id]}}
+                            for id in kwargs["ids"] if id in store}
             })
 
         def upsert(self, **kwargs):

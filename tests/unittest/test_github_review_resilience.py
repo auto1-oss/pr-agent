@@ -6,8 +6,8 @@ from requests.exceptions import RequestException
 
 from pr_agent.algo.git_patch_processing import extract_hunk_headers
 from pr_agent.algo.types import FilePatchInfo
+from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.git_providers.github_provider import GithubProvider
-from pr_agent.tools.pr_reviewer import PRReviewer
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 
@@ -120,17 +120,11 @@ def test_pr_reviewer_initial_vars_ignore_cached_related_tickets(monkeypatch):
         def get_commit_messages(self):
             return ""
 
-    captured_vars = {}
-
-    class FakeTokenHandler:
-        def __init__(self, _pr, vars, _system, _user):
-            captured_vars.update(vars)
-
     class FakeAIHandler:
         def __init__(self):
             self.main_pr_language = None
 
-    import pr_agent.tools.pr_reviewer as pr_reviewer_module
+    import pr_agent.commands.pr_reviewer as pr_reviewer_module
     from pr_agent.config_loader import get_settings
 
     settings = get_settings()
@@ -138,7 +132,6 @@ def test_pr_reviewer_initial_vars_ignore_cached_related_tickets(monkeypatch):
 
     monkeypatch.setattr(pr_reviewer_module, "get_git_provider_with_context", lambda _pr_url: FakeGitProvider())
     monkeypatch.setattr(pr_reviewer_module, "get_main_pr_language", lambda _languages, _files: "python")
-    monkeypatch.setattr(pr_reviewer_module, "TokenHandler", FakeTokenHandler)
 
     try:
         settings.set("related_tickets", [{"title": "stale", "labels": ["bad-shape"]}])
@@ -146,6 +139,5 @@ def test_pr_reviewer_initial_vars_ignore_cached_related_tickets(monkeypatch):
         reviewer = PRReviewer("https://example.com/org/repo/pull/1", ai_handler=FakeAIHandler)
 
         assert reviewer.vars["related_tickets"] == []
-        assert captured_vars["related_tickets"] == []
     finally:
         restore_settings(settings_snapshot)

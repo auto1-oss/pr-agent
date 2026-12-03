@@ -14,11 +14,14 @@ from dynaconf import Dynaconf
 from dynaconf.loaders import env_loader
 from starlette_context import context
 
-from pr_agent.config_loader import get_settings
+from pr_agent.algo.review_json_output import hosted_markdown_config_error, hosted_markdown_export
+from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.config_loader import DEFAULT_BOT_DISPLAY_NAME, get_bot_display_name, get_settings
 from pr_agent.config_security import (
     PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION,
     REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION,
     REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS,
+    canonical_setting_name,
     is_repo_host_only_key,
 )
 from pr_agent.custom_merge_loader import MAX_TOML_SIZE_IN_BYTES, validate_file_security
@@ -82,29 +85,51 @@ def _resolve_extra_config_to_file(source):
     if not source:
         return None, False
 
+    frozen = context.get("automatic_host_settings_source") == source if context.exists() else False
+    cached = context.setdefault("extra_config_payloads", {}) if context.exists() else {}
+    if frozen and source in cached:
+        return None, False
+
     # Bare Windows drive-letter paths must be handled before urlparse() — it
     # would otherwise treat the drive letter as a URL scheme.
     if _WINDOWS_DRIVE_PATH_RE.match(source):
-        if os.path.isfile(source):
-            return source, False
-        get_logger().warning(f"Extra config not found at local path: {source}")
-        return None, False
+        local_path = source
+    else:
+        local_path = None
 
-    parsed = urlparse(source)
-    scheme = (parsed.scheme or "").lower()
+    parsed = urlparse(source) if local_path is None else None
+    scheme = (parsed.scheme or "").lower() if parsed else ""
 
-    # Local path (bare or file://)
+    # Local path (bare or file:// or a Windows drive path)
     if scheme in ("", "file"):
-        if scheme == "file":
-            # Preserve any non-localhost netloc (UNC-style file://host/share/...)
-            # and URL-decode percent-encoded path components via url2pathname.
-            netloc = parsed.netloc or ""
-            raw = parsed.path
-            if netloc and netloc.lower() != "localhost":
-                raw = f"//{netloc}{raw}"
-            local_path = url2pathname(raw)
-        else:
-            local_path = source
+        if local_path is None:
+            if scheme == "file":
+                # Preserve UNC-style paths and URL-decode percent escapes.
+                netloc = parsed.netloc or ""
+                raw = parsed.path
+                if netloc and netloc.lower() != "localhost":
+                    raw = f"//{netloc}{raw}"
+                local_path = url2pathname(raw)
+            else:
+                local_path = source
+        if frozen:
+            if os.path.splitext(local_path)[1].lower() != ".toml":
+                get_logger().warning(f"Only .toml files are allowed. Skipping: {local_path}")
+                cached[source] = None
+                return None, False
+            try:
+                with open(local_path, "rb") as stream:
+                    data = stream.read(MAX_TOML_SIZE_IN_BYTES + 1)
+                if len(data) > MAX_TOML_SIZE_IN_BYTES:
+                    get_logger().warning(f"Extra config exceeds {MAX_TOML_SIZE_IN_BYTES} bytes: {local_path}")
+                    cached[source] = None
+                    return None, False
+                cached[source] = data
+                return None, False
+            except OSError:
+                cached[source] = None
+                get_logger().warning(f"Extra config not found at local path: {local_path}")
+                return None, False
         if os.path.isfile(local_path):
             return local_path, False
         get_logger().warning(f"Extra config not found at local path: {local_path}")
@@ -112,6 +137,8 @@ def _resolve_extra_config_to_file(source):
 
     if scheme not in ("http", "https"):
         get_logger().warning(f"Unsupported scheme for extra config: {scheme}")
+        if frozen:
+            cached[source] = None
         return None, False
 
     # Fetch over HTTP(S)
@@ -130,25 +157,57 @@ def _resolve_extra_config_to_file(source):
             )
 
     try:
-        req = Request(source, headers=headers, method="GET")
-        with urlopen(req, timeout=_FETCH_TIMEOUT_SECONDS) as resp:
-            data = resp.read(_MAX_EXTRA_CONFIG_BYTES + 1)
+        # Reuse remote payloads within a request; each replay still uses a fresh tempfile.
+        # A failed frozen load stores None. Once a manual webhook command
+        # unpins the source, allow the original best-effort refetch behavior.
+        cache_hit = cached.get(source) is not None
+        if cache_hit:
+            data = cached[source]
+        else:
+            req = Request(source, headers=headers, method="GET")
+            with urlopen(req, timeout=_FETCH_TIMEOUT_SECONDS) as resp:
+                data = resp.read(_MAX_EXTRA_CONFIG_BYTES + 1)
         if len(data) > _MAX_EXTRA_CONFIG_BYTES:
             get_logger().warning(
                 f"Extra config exceeds {_MAX_EXTRA_CONFIG_BYTES} bytes, skipping: {safe_url}"
             )
+            if frozen:
+                cached[source] = None
+            return None, False
+        cached[source] = data
+        if not cache_hit:
+            get_logger().info(f"Fetched extra config from {safe_url} ({len(data)} bytes)")
+        if frozen:
             return None, False
         fd, tmp_path = tempfile.mkstemp(suffix=".toml")
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        get_logger().info(f"Fetched extra config from {safe_url} ({len(data)} bytes)")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
         return tmp_path, True
     except Exception as e:
         get_logger().warning(f"Failed to fetch extra config from {safe_url}: {e}")
+        if frozen:
+            cached[source] = None
         return None, False
 
 
-def _reapply_env_overrides():
+def _restore_authenticated_provider_settings():
+    """Keep verified request credentials authoritative over host and repository layers."""
+    if context.exists():
+        for key, value in context.get("authenticated_provider_settings", {}).items():
+            if (key.lower() == "github.deployment_type"
+                    and not _as_bool_setting(
+                        get_settings().get("GITHUB_APP.OVERRIDE_DEPLOYMENT_TYPE", True), default=True,
+                    )):
+                # An explicit trusted Host choice can disable the default App-mode override.
+                continue
+            section, name = key.split(".")
+            section_settings = get_settings().get(section, {})
+            for shadow in [k for k in section_settings if k.lower() == name and k != name]:
+                del section_settings[shadow]
+            get_settings().set(key, value)
+
+
+def _reapply_env_overrides(*, raise_on_error: bool = False):
     """
     Re-run dynaconf's env_loader against the global settings so env-sourced
     values win over any keys just merged from a config file.
@@ -162,9 +221,25 @@ def _reapply_env_overrides():
     try:
         env_loader.load(get_settings())
     except Exception as e:
-        # Never let a precedence-restoration error block apply_repo_settings;
-        # log and continue with whatever state the merge left.
+        # Preserve best-effort repository settings, but fail closed on frozen Host settings.
         get_logger().warning(f"Failed to re-apply env-var overrides: {e}")
+        if raise_on_error:
+            raise
+    finally:
+        _restore_authenticated_provider_settings()
+
+
+def _merge_section_keys(section_dict: dict, contents: dict):
+    """Merge contents into section_dict, replacing keys case-insensitively.
+
+    Dynaconf looks keys up case-insensitively, so a key that differs only in
+    casing from an existing one must replace it instead of sitting beside it
+    (the effective value would otherwise depend on dict ordering).
+    """
+    for key, value in contents.items():
+        for existing_key in [k for k in section_dict if k.lower() == key.lower()]:
+            del section_dict[existing_key]
+        section_dict[key] = value
 
 
 def _apply_settings_from_file(path: str, label: str):
@@ -219,8 +294,7 @@ def _apply_settings_from_file(path: str, label: str):
             if not contents:
                 continue
             section_dict = copy.deepcopy(get_settings().as_dict().get(section, {}))
-            for key, value in contents.items():
-                section_dict[key] = value
+            _merge_section_keys(section_dict, contents)
             get_settings().unset(section)
             get_settings().set(section, section_dict, merge=False)
             merged_sections.append(section)
@@ -235,42 +309,114 @@ def _apply_settings_from_file(path: str, label: str):
         get_logger().info(
             f"Applied {label} settings from {path} (sections merged: {sorted(merged_sections)})"
         )
+        return new_settings.as_dict()
     except Exception as e:
         get_logger().warning(f"Failed to apply {label} settings from {path}: {e}")
 
 
+def _apply_settings_from_bytes(data: bytes, label: str):
+    """Replay a trusted, frozen host TOML snapshot without needing a writable temp directory."""
+    previous_settings = None
+    try:
+        parsed = tomllib.loads(data.decode("utf-8"))
+        validate_file_security(parsed, "host configuration")
+        for section, contents in parsed.items():
+            if not isinstance(contents, dict):
+                raise ValueError(f"Host settings section '{section}' must be a table")
+        # Keep a request-local rollback point before merging any Host sections.
+        if context.exists() and context.get("settings") is not None:
+            previous_settings = copy.deepcopy(get_settings())
+        merged_sections = []
+        for section, contents in parsed.items():
+            if not contents:
+                continue
+            section_name = section.upper()
+            section_dict = copy.deepcopy(get_settings().as_dict().get(section_name, {}))
+            _merge_section_keys(section_dict, contents)
+            get_settings().unset(section_name)
+            get_settings().set(section_name, section_dict, merge=False)
+            merged_sections.append(section_name)
+        _reapply_env_overrides(raise_on_error=True)
+        get_logger().info(f"Applied {label} settings (sections merged: {sorted(merged_sections)})")
+        return parsed
+    except Exception as e:
+        if previous_settings is not None:
+            context["settings"] = previous_settings
+        get_logger().warning(f"Failed to apply {label} settings from frozen host configuration: {e}")
+        if context.exists():
+            source = context.get("automatic_host_settings_source")
+            if source:
+                context.setdefault("extra_config_payloads", {})[source] = None
+
+
+def _extra_config_disables_message_logging(contents: dict | None) -> bool:
+    """Check the trusted extra config, not the mutable request settings."""
+    if not contents:
+        return False
+    disabled = False
+    for section, values in contents.items():
+        if section.lower() == "litellm" and isinstance(values, dict):
+            for key, value in values.items():
+                if key.lower() == "turn_off_message_logging":
+                    disabled = _as_bool_setting(value, setting_name="LITELLM.TURN_OFF_MESSAGE_LOGGING")
+    return disabled
+
+
+def apply_host_settings():
+    """Merge CONFIG.EXTRA_CONFIG_URL before provider initializers read connection settings."""
+    os.environ["AUTO_CAST_FOR_DYNACONF"] = "false"
+    extra_source = (
+        context.get("automatic_host_settings_source")
+        if context.exists() and context.get("automatic_host_settings_source")
+        else get_settings().get("CONFIG.EXTRA_CONFIG_URL", None)
+    )
+    if isinstance(extra_source, str):
+        extra_source = extra_source.strip()
+    # The loaded file may clear its own URL; keep the original selection for this request.
+    if context.exists() and isinstance(extra_source, str) and extra_source.strip():
+        context["extra_config_source_seen"] = True
+    try:
+        if isinstance(extra_source, str) and extra_source.strip():
+            extra_path, extra_is_temp = _resolve_extra_config_to_file(extra_source)
+            trusted_settings = None
+            if context.exists() and context.get("automatic_host_settings_source") == extra_source.strip():
+                payload = context.get("extra_config_payloads", {}).get(extra_source.strip())
+                if payload is not None:
+                    trusted_settings = _apply_settings_from_bytes(payload, label="extra")
+            elif extra_path:
+                try:
+                    trusted_settings = _apply_settings_from_file(extra_path, label="extra")
+                finally:
+                    if extra_is_temp:
+                        try:
+                            os.remove(extra_path)
+                        except Exception as error:
+                            get_logger().error(f"Failed to remove temp extra config {extra_path}: {error}")
+            # Only elevate an effective opt-out that originated in trusted host TOML.
+            key = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
+            if (
+                context.exists()
+                and _extra_config_disables_message_logging(trusted_settings)
+                and _as_bool_setting(get_settings().get(key, False), setting_name=key)
+            ):
+                context["_pr_agent_host_message_logging_disabled"] = True
+        elif extra_source is not None and not isinstance(extra_source, str):
+            get_logger().warning(f"Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got {type(extra_source).__name__}")
+    finally:
+        _restore_authenticated_provider_settings()
+
+
 def apply_repo_settings(pr_url, report_errors: bool = True):
+    """Apply repository overrides and return the provider that loaded them."""
     os.environ["AUTO_CAST_FOR_DYNACONF"] = "false"
     _restore_per_directory_settings()
 
-    # Apply external/shared config FIRST, before constructing the git provider:
-    # provider initialisers (e.g. GitLabProvider reads GITLAB.PERSONAL_ACCESS_TOKEN
-    # at __init__) need to see any provider-critical settings that come from the
-    # extra file. Repo-local .pr_agent.toml is still applied later and overrides
-    # the extra file on conflicting keys.
-    extra_source = get_settings().get("CONFIG.EXTRA_CONFIG_URL", None)
-    if isinstance(extra_source, str) and extra_source.strip():
-        extra_path, extra_is_temp = _resolve_extra_config_to_file(extra_source)
-        if extra_path:
-            try:
-                # _apply_settings_from_file() re-applies env-var overrides
-                # itself, so env precedence is restored before the provider
-                # is constructed below.
-                _apply_settings_from_file(extra_path, label="extra")
-            finally:
-                if extra_is_temp:
-                    try:
-                        os.remove(extra_path)
-                    except Exception as e:
-                        get_logger().error(
-                            f"Failed to remove temp extra config {extra_path}: {e}"
-                        )
-    elif extra_source is not None and not isinstance(extra_source, str):
-        get_logger().warning(
-            "Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got "
-            f"{type(extra_source).__name__}"
-        )
-
+    # The webhook marks automatic dispatch at runtime. Replaying a host TOML must
+    # not turn an already-running automatic command into a manual one.
+    is_auto_command = get_settings().get("CONFIG.IS_AUTO_COMMAND", False) is True
+    apply_host_settings()
+    if is_auto_command:
+        get_settings().set("CONFIG.IS_AUTO_COMMAND", True)
     git_provider = get_git_provider_with_context(pr_url)
 
     if get_settings().config.use_repo_settings_file:
@@ -324,6 +470,7 @@ def apply_repo_settings(pr_url, report_errors: bool = True):
                     os.remove(repo_settings_file)
                 except Exception as e:
                     get_logger().error(f"Failed to remove temporary settings file {repo_settings_file}: {e}")
+    return git_provider
 
 
 def _restore_per_directory_settings():
@@ -334,7 +481,7 @@ def _restore_per_directory_settings():
         contents = copy.deepcopy(settings.as_dict().get(section, {}))
         for key, (present, value) in original_values.items():
             for current_key in list(contents):
-                if current_key.lower() == key:
+                if canonical_setting_name(current_key) == key:
                     del contents[current_key]
             if present:
                 contents[key] = value
@@ -404,6 +551,8 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
         if not isinstance(contents, dict) or not contents:
             get_logger().debug(f"Skipping non-table or empty section: {section}")
             continue
+        section = canonical_setting_name(section)
+        section_name = section
         if configured_allowed_keys is not None:
             rejected = [
                 key for key in contents
@@ -429,25 +578,27 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
             if not contents:
                 continue
         if repo_settings_scope == "per_directory":
-            if section.lower() not in REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS:
+            if section_name not in REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS:
                 get_logger().warning(
                     f"Ignoring section [{section}] from per-directory settings: only "
                     f"{sorted(REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS)} may be set per directory"
                 )
                 continue
-            per_dir_allowed_keys = REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS[section.lower()]
+            per_dir_allowed_keys = REPO_PER_DIRECTORY_OVERRIDABLE_SECTIONS[section_name]
             if isinstance(per_dir_allowed_keys, frozenset):
-                rejected = [k for k in contents if k.lower() not in per_dir_allowed_keys]
+                rejected = [k for k in contents if canonical_setting_name(k) not in per_dir_allowed_keys]
                 if rejected:
                     get_logger().warning(
                         f"Ignoring non-overridable key(s) {rejected} in section [{section}] from "
                         f"per-directory settings; only {sorted(per_dir_allowed_keys)} may be set here"
                     )
-                contents = {k: v for k, v in contents.items() if k.lower() in per_dir_allowed_keys}
+                contents = {
+                    k: v for k, v in contents.items() if canonical_setting_name(k) in per_dir_allowed_keys
+                }
                 if not contents:
                     continue
-            if section.lower() == "pr_description":
-                normalized_contents = {key.lower(): value for key, value in contents.items()}
+            if section_name == "pr_description":
+                normalized_contents = {canonical_setting_name(key): value for key, value in contents.items()}
                 threshold = normalized_contents.get("collapsible_file_list_threshold")
                 if (
                     "collapsible_file_list_threshold" in normalized_contents
@@ -463,21 +614,23 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
                     )
                     contents = {
                         key: value for key, value in contents.items()
-                        if key.lower() != "collapsible_file_list_threshold"
+                        if canonical_setting_name(key) != "collapsible_file_list_threshold"
                     }
                     if not contents:
                         continue
-            per_dir_host_only_keys = PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION.get(section.lower(), frozenset())
-            rejected = [k for k in contents if k.lower() in per_dir_host_only_keys]
+            per_dir_host_only_keys = PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION.get(section_name, frozenset())
+            rejected = [k for k in contents if canonical_setting_name(k) in per_dir_host_only_keys]
             if rejected:
                 get_logger().warning(
                     f"Ignoring host-only key(s) {rejected} in section [{section}] from per-directory settings"
                 )
-            contents = {k: v for k, v in contents.items() if k.lower() not in per_dir_host_only_keys}
+            contents = {
+                k: v for k, v in contents.items() if canonical_setting_name(k) not in per_dir_host_only_keys
+            }
             if not contents:
                 continue
-            if section.lower() == "config":
-                normalized_contents = {key.lower(): value for key, value in contents.items()}
+            if section_name == "config":
+                normalized_contents = {canonical_setting_name(key): value for key, value in contents.items()}
                 invalid_config_keys = [
                     key for key in ("model", "model_weak", "model_reasoning", "response_language")
                     if key in normalized_contents
@@ -488,7 +641,8 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
                         f"Ignoring non-string or empty setting(s) {invalid_config_keys} from per-directory settings"
                     )
                     contents = {
-                        key: value for key, value in contents.items() if key.lower() not in invalid_config_keys
+                        key: value for key, value in contents.items()
+                        if canonical_setting_name(key) not in invalid_config_keys
                     }
                 if not contents:
                     continue
@@ -506,18 +660,21 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
                         "Ignoring invalid temperature setting from per-directory settings; expected a finite number "
                         "between 0 and 2"
                     )
-                    contents = {key: value for key, value in contents.items() if key.lower() != "temperature"}
+                    contents = {
+                        key: value for key, value in contents.items()
+                        if canonical_setting_name(key) != "temperature"
+                    }
                 if not contents:
                     continue
-        allowed_keys = REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION.get(section.lower())
+        allowed_keys = REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION.get(section_name)
         if allowed_keys is not None:
-            rejected = [k for k in contents if k.lower() not in allowed_keys]
+            rejected = [k for k in contents if canonical_setting_name(k) not in allowed_keys]
             if rejected:
                 get_logger().warning(
                     f"Ignoring host-only key(s) {rejected} in section [{section}] from repo "
                     f"settings; only {sorted(allowed_keys)} may be set per-repo for this section"
                 )
-            contents = {k: v for k, v in contents.items() if k.lower() in allowed_keys}
+            contents = {k: v for k, v in contents.items() if canonical_setting_name(k) in allowed_keys}
             if not contents:
                 continue
         else:
@@ -533,18 +690,12 @@ def _apply_repo_settings_file(repo_settings_file, repo_settings_scope="repo"):
         if repo_settings_scope == "per_directory":
             previous = vars(get_settings()).setdefault("_per_directory_original_values", {})
             original_values = previous.setdefault(section.upper(), {})
-            normalized = {key.lower(): value for key, value in section_dict.items()}
+            normalized = {canonical_setting_name(key): value for key, value in section_dict.items()}
             for key in contents:
+                key_name = canonical_setting_name(key)
                 original_values.setdefault(
-                    key.lower(), (key.lower() in normalized, copy.deepcopy(normalized.get(key.lower()))))
-        for key, value in contents.items():
-            # Dynaconf looks up keys case-insensitively, so replacing the existing key
-            # (whatever its casing) keeps the newer value from a nearer/sibling config
-            # deterministic instead of leaving an "canonical-cased" duplicate beside it.
-            for existing_key in list(section_dict):
-                if existing_key.lower() == key.lower():
-                    del section_dict[existing_key]
-            section_dict[key] = value
+                    key_name, (key_name in normalized, copy.deepcopy(normalized.get(key_name))))
+        _merge_section_keys(section_dict, contents)
         get_settings().unset(section)
         get_settings().set(section, section_dict, merge=False)
     # Same precedence-restoration rationale as the extra-config path: env-sourced values
@@ -814,19 +965,32 @@ def handle_configurations_errors(config_errors, git_provider):
 
         for err in config_errors:
             if err:
-                err_message = err['error']
                 config_type = err['category']
-                header = f"❌ **PR-Agent failed to apply '{config_type}' repo settings**"
+                # Parser/security diagnostics can contain private table names or values,
+                # even when the shared file body is omitted from the comment.
+                err_message = (
+                    "Invalid shared configuration; check the settings repository and server logs for details."
+                    if config_type in {"global", "group"} else err['error']
+                )
+                if hosted_markdown_export.get():
+                    # Preserve local diagnostics without writing to the hosting platform.
+                    hosted_markdown_config_error.set(True)
+                    get_logger().warning(
+                        "Configuration error during unpublished hosted review export",
+                        artifact={"category": config_type, "error": err_message},
+                    )
+                    continue
+                bot_display_name = get_bot_display_name()
+                header = f"❌ **{bot_display_name} failed to apply '{config_type}' repo settings**"
                 body = (
                     f"{header}\n\nThe configuration file needs to be a valid "
                     "[TOML](https://docs.pr-agent.ai/usage-guide/configuration_options/), please fix it.\n\n"
                 )
                 body += f"___\n\n**Error message:**\n`{err_message}`\n\n"
-                if config_type == "global":
-                    # Global content is redacted, so we never render it — skip decoding it entirely.
-                    # Global settings live in the repo named by config.global_settings_repo, scoped
-                    # per platform (GitHub organization, GitLab group, or Bitbucket workspace).
-                    body += ("\n\nThe invalid configuration came from the global settings "
+                if config_type in {"global", "group"}:
+                    # Shared settings may contain private values: never render their contents
+                    # into a reviewed repository, including GitLab subgroup configuration.
+                    body += (f"\n\nThe invalid configuration came from the {config_type} settings "
                              "repository (`config.global_settings_repo`).")
                 else:
                     settings_content = err['settings']
@@ -841,7 +1005,11 @@ def handle_configurations_errors(config_errors, git_provider):
                         )
                     else:
                         body += f"\n\n**Configuration content:**\n\n```toml\n{configuration_file_content}\n```\n\n"
-                get_logger().warning("Sending a 'configuration error' comment to the PR", artifact={'body': body})
+
+                # Build a minimal log body that excludes raw configuration content
+                log_body = f"{header}\n\n**Error message:**\n`{err_message}`"
+
+                get_logger().warning("Sending a 'configuration error' comment to the PR", artifact={'body': log_body})
                 # git_provider.publish_comment(body)
                 if hasattr(git_provider, 'publish_persistent_comment'):
                     # Use a per-scope name so multiple settings errors (e.g. global + local) don't
@@ -851,7 +1019,10 @@ def handle_configurations_errors(config_errors, git_provider):
                                                             initial_header=header,
                                                             update_header=False,
                                                             final_update_message=False,
-                                                            name=f"config-errors-{config_type}")
+                                                            name=f"config-errors-{config_type}",
+                                                            legacy_initial_header=(
+                                                                f"❌ **{DEFAULT_BOT_DISPLAY_NAME} failed to apply "
+                                                                f"'{config_type}' repo settings**"))
                 else:
                     git_provider.publish_comment(body)
     except Exception as e:

@@ -1,6 +1,6 @@
 """In-place chunk progress reporting for the `/review` and `/improve` chunked flows.
 
-The placeholder both tools publish is frozen today: `/review` writes `"Preparing review..."`
+The placeholder both commands publish is frozen today: `/review` writes `"Preparing review..."`
 once and `/improve` writes the animated work-in-progress body, then neither is touched until
 the final output replaces it. A chunked run makes several parallel model calls plus retries
 that can take minutes, so both now rewrite the placeholder as chunks settle. These tests cover
@@ -14,16 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from pr_agent.config_loader import get_settings
-from pr_agent.tools.pr_code_suggestions import PRCodeSuggestions
-from pr_agent.tools.pr_description import DESCRIBE_PROGRESS_COMMENT, PRDescription
-from pr_agent.tools.pr_reviewer import PRReviewer
-from pr_agent.tools.progress_comment import (
+from pr_agent.algo.pr_processing import PackedPRDiffs
+from pr_agent.commands.pr_description import DESCRIBE_PROGRESS_COMMENT, PRDescription
+from pr_agent.commands.pr_reviewer import PRReviewer
+from pr_agent.commands.progress_comment import (
     ChunkProgressReporter,
     chunk_progress_line,
     edit_comment_safely,
     supports_editable_progress_comment,
 )
+from pr_agent.config_loader import get_settings
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 _REVIEW_KEYS = (
@@ -33,14 +33,6 @@ _REVIEW_KEYS = (
     "pr_reviewer.enable_large_pr_chunking",
     "pr_reviewer.max_number_of_calls",
     "pr_reviewer.persistent_comment",
-)
-_SUGGESTION_KEYS = (
-    "config.publish_output",
-    "config.publish_output_progress",
-    "config.is_auto_command",
-    "pr_code_suggestions.decouple_hunks",
-    "pr_code_suggestions.parallel_calls",
-    "pr_code_suggestions.max_number_of_calls",
 )
 
 CHUNK_A = """review:
@@ -64,21 +56,6 @@ CHUNK_B = """review:
   security_concerns: |
     SQL injection: the query is built by string concatenation
 """
-
-_SUGGESTION_CHUNK = {"code_suggestions": []}
-
-
-class _FakeBudget:
-    """Stand in for the token budget without clipping, so only the progress path is exercised."""
-
-    def __init__(self, *_args, **_kwargs):
-        self.token_handler = SimpleNamespace(prompt_tokens=0, count_tokens=len)
-
-    def require_input_capacity(self, *_args, **_kwargs):
-        return None
-
-    def fit_optional_text(self, optional_text, *_args, **_kwargs):
-        return SimpleNamespace(optional_text=optional_text)
 
 
 def _review_progress_editor(**overrides):
@@ -105,7 +82,7 @@ def _stub_ticket_budget_fit(reviewer):
     from `_prepare_prediction` onward.
     """
     return patch(
-        "pr_agent.tools.pr_reviewer.fit_related_tickets_to_prompt_budget",
+        "pr_agent.commands.pr_reviewer.fit_related_tickets_to_prompt_budget",
         side_effect=lambda _pr, variables, _system, _user, _model, **_kwargs:
         (variables, reviewer.token_handler),
     )
@@ -117,6 +94,9 @@ def _make_reviewer(provider, chunk_predictions):
     reviewer.small_file_context = False
     reviewer.git_provider = provider
     reviewer.ai_handler = MagicMock()
+    # Keep the chunks on plain gather: these tests target progress reporting, and a
+    # truthy mock would turn on the staggered first chunk (#4876).
+    reviewer.ai_handler.prompt_cache_active = MagicMock(return_value=False)
     reviewer.token_handler = MagicMock()
     reviewer.token_handler.prompt_tokens = 0
     reviewer.token_handler.count_tokens.side_effect = len
@@ -145,12 +125,12 @@ def _make_reviewer(provider, chunk_predictions):
 async def _run_chunked_review(reviewer, chunk_count=2):
     with (
         patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
-        patch("pr_agent.tools.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
+        patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
         patch(
-            "pr_agent.tools.pr_reviewer.get_pr_multi_diffs",
-            return_value=([f"chunk-{index}" for index in range(chunk_count)], []),
+            "pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
+            return_value=PackedPRDiffs([f"chunk-{index}" for index in range(chunk_count)], [], []),
         ),
-        patch("pr_agent.tools.pr_reviewer.extract_and_cache_pr_tickets", AsyncMock()),
+        patch("pr_agent.commands.pr_reviewer.extract_and_cache_pr_tickets", AsyncMock()),
         _stub_ticket_budget_fit(reviewer),
     ):
         await reviewer.run()
@@ -291,8 +271,8 @@ async def test_review_progress_counts_include_chunks_an_earlier_attempt_finished
 
     with (
         patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
-        patch("pr_agent.tools.pr_reviewer.get_pr_multi_diffs",
-              return_value=(["chunk-0", "chunk-1"], [])),
+        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
+              return_value=PackedPRDiffs(["chunk-0", "chunk-1"], [], [])),
     ):
         await reviewer._prepare_chunked_prediction("model")
 
@@ -310,8 +290,8 @@ async def test_review_progress_never_moves_backward_across_a_fallback(published_
 
     with (
         patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
-        patch("pr_agent.tools.pr_reviewer.get_pr_multi_diffs",
-              return_value=(["chunk-0", "chunk-1"], [])),
+        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
+              return_value=PackedPRDiffs(["chunk-0", "chunk-1"], [], [])),
     ):
         with pytest.raises(RuntimeError):
             await reviewer._prepare_chunked_prediction("model-a")
@@ -389,125 +369,6 @@ async def test_a_failing_progress_edit_does_not_affect_the_review_result(publish
     provider.publish_comment.assert_any_call("### PR Reviewer Guide\n\ntext")
 
 
-def _make_suggestion_tool(provider, chunk_predictions):
-    tool = PRCodeSuggestions.__new__(PRCodeSuggestions)
-    tool.findings_metadata = False
-    tool.small_file_context = False
-    tool.git_provider = provider
-    tool.pr_url = "https://example.invalid/pull/1"
-    tool.progress_response = None
-    tool._progress_base_body = None
-    tool._chunk_progress = None
-    tool.incremental = SimpleNamespace(is_incremental=False)
-    tool._output_published = False
-    tool.progress = "## Generating PR code suggestions\n\nWork in progress ..."
-    tool.vars = {"diff": "", "diff_no_line_numbers": ""}
-    tool.pr_code_suggestions_prompt_system = "system"
-    tool.pr_code_suggestions_prompt_user = "user"
-    tool.ai_handler = MagicMock()
-    tool._limit_suggestions_per_file = lambda suggestions: suggestions
-
-    remaining = list(chunk_predictions)
-
-    async def fake_get_prediction(model, numbered, unnumbered):
-        value = remaining.pop(0) if len(remaining) > 1 else remaining[0]
-        if isinstance(value, BaseException):
-            raise value
-        return value
-
-    tool._get_prediction = fake_get_prediction
-    return tool
-
-
-async def _run_chunked_suggestions(tool, chunk_count=3, **overrides):
-    """Drive `prepare_prediction_main` over a split diff, which is where chunks are predicted."""
-    chunks = [f"chunk-{index}" for index in range(chunk_count)]
-    settings = get_settings()
-    settings.set("config.publish_output", True)
-    settings.set("config.publish_output_progress", True)
-    settings.set("config.is_auto_command", False)
-    settings.set("pr_code_suggestions.decouple_hunks", True)
-    settings.set("pr_code_suggestions.parallel_calls", True)
-    settings.set("pr_code_suggestions.max_number_of_calls", chunk_count)
-    with (
-        patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
-        patch(
-            "pr_agent.tools.pr_code_suggestions.get_pr_multi_diffs",
-            return_value=(chunks, []),
-        ),
-        patch(
-            "pr_agent.tools.pr_code_suggestions.AttemptTokenBudget.for_prompt_attempt",
-            side_effect=lambda *_args, **_kwargs: _FakeBudget(),
-        ),
-        patch("pr_agent.tools.pr_code_suggestions.get_effective_fallback_chain",
-              return_value=overrides.get("fallback_chain")),
-    ):
-        return await tool.prepare_prediction_main("gpt-4o")
-
-
-@pytest.fixture
-def published_suggestions():
-    snapshot = snapshot_settings(_SUGGESTION_KEYS)
-    yield
-    restore_settings(snapshot)
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_comment_reports_each_settled_chunk(published_suggestions):
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    await _run_chunked_suggestions(tool)
-
-    assert [body.splitlines()[-1] for body in edits] == [
-        "analyzed 1 of 3 chunks",
-        "analyzed 2 of 3 chunks",
-        "analyzed 3 of 3 chunks",
-    ]
-    # The GIF placeholder is preserved; only the progress line is appended to it.
-    assert all(body.startswith(tool.progress) for body in edits)
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_comment_reports_a_failed_chunk(published_suggestions):
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(
-        provider, [_SUGGESTION_CHUNK, RuntimeError("model refused"), _SUGGESTION_CHUNK])
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    await _run_chunked_suggestions(tool)
-
-    assert tool.failed_chunk_count == 1
-    assert edits[-1].splitlines()[-1] == "analyzed 3 of 3 chunks, 1 chunk failed"
-
-
-@pytest.mark.asyncio
-async def test_suggestion_retried_chunks_count_towards_the_total(published_suggestions):
-    """A recovered chunk is extra work, so the total grows with it instead of overflowing."""
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(
-        provider, [_SUGGESTION_CHUNK, RuntimeError("model refused"), _SUGGESTION_CHUNK])
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    # A live fallback chain is what lets the failed chunk be retried with another model.
-    with patch(
-        "pr_agent.tools.pr_code_suggestions.get_effective_fallback_chain",
-        return_value=[("gpt-4o", None), ("gpt-4.1", None)],
-    ):
-        data = await _run_chunked_suggestions(
-            tool, fallback_chain=[("gpt-4o", None), ("gpt-4.1", None)])
-
-    assert data == {"code_suggestions": []}
-    assert tool.failed_chunk_count == 0
-    # 3 chunks plus the 1 retried: the recovery round finishes the work rather than
-    # reporting more completions than there were chunks.
-    assert edits[-1].splitlines()[-1] == "analyzed 4 of 4 chunks"
-
-
 _DESCRIBE_KEYS = (
     "config.publish_output",
     "config.publish_output_progress",
@@ -530,38 +391,40 @@ _DESCRIBE_CHUNK = (
 )
 
 
-def _make_describe_tool(provider, chunk_predictions):
-    tool = PRDescription.__new__(PRDescription)
-    tool.git_provider = provider
-    tool.pr_url = "https://example.invalid/pull/1"
-    tool.pr_id = 1
-    tool.ai_handler = MagicMock()
-    tool.vars = {"title": "t", "diff": "", "include_file_summary_changes": True}
-    tool.user_description = ""
-    tool.keys_fix = []
-    tool.progress_response = SimpleNamespace(id=1, body=DESCRIBE_PROGRESS_COMMENT)
-    tool._chunk_progress = None
+def _make_describe_command(provider, chunk_predictions):
+    command = PRDescription.__new__(PRDescription)
+    command.git_provider = provider
+    command.pr_url = "https://example.invalid/pull/1"
+    command.pr_id = 1
+    command.ai_handler = MagicMock()
+    # Keep the chunks on plain gather; see the reviewer factory above (#4876).
+    command.ai_handler.prompt_cache_active = MagicMock(return_value=False)
+    command.vars = {"title": "t", "diff": "", "include_file_summary_changes": True}
+    command.user_description = ""
+    command.keys_fix = []
+    command.progress_response = SimpleNamespace(id=1, body=DESCRIBE_PROGRESS_COMMENT)
+    command._chunk_progress = None
 
     async def extend_uncovered(walkthrough):
         return walkthrough
 
-    tool.extend_uncovered_files = extend_uncovered
+    command.extend_uncovered_files = extend_uncovered
 
     remaining = list(chunk_predictions)
 
     async def fake_get_prediction(model, patches_diff, prompt=""):
         if prompt != "pr_description_only_files_prompts":
-            return "### PR Walker\n\nwalkthrough"
+            return "title: PR Walker\ndescription: walkthrough"
         value = remaining.pop(0) if len(remaining) > 1 else remaining[0]
         if isinstance(value, BaseException):
             raise value
         return value
 
-    tool._get_prediction = fake_get_prediction
-    return tool
+    command._get_prediction = fake_get_prediction
+    return command
 
 
-async def _run_chunked_describe(tool, chunk_count=2, **overrides):
+async def _run_chunked_describe(command, chunk_count=2, **overrides):
     settings = get_settings()
     settings.set("config.publish_output", True)
     settings.set("config.publish_output_progress", overrides.get("publish_output_progress", True))
@@ -571,25 +434,25 @@ async def _run_chunked_describe(tool, chunk_count=2, **overrides):
     settings.set("pr_description.async_ai_calls", overrides.get("async_ai_calls", True))
     with (
         patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
-        patch("pr_agent.tools.pr_description.get_pr_diff", return_value=("", [])),
+        patch("pr_agent.commands.pr_description.get_pr_diff", return_value=("", [])),
         patch(
-            "pr_agent.tools.pr_description.get_pr_diff_multiple_patchs",
+            "pr_agent.commands.pr_description.get_pr_diff_multiple_patchs",
             return_value=(
                 [f"chunk-{index}" for index in range(chunk_count)],
                 [1] * chunk_count,
                 [],
                 [],
                 {},
-                [[f"file-{index}.py"] for index in range(chunk_count)],
+                [["a.py"] for _ in range(chunk_count)],
             ),
         ),
         patch(
-            "pr_agent.tools.pr_description.fit_related_tickets_to_prompt_budget",
+            "pr_agent.commands.pr_description.fit_related_tickets_to_prompt_budget",
             side_effect=lambda _pr, variables, _system, _user, _model, **_kwargs:
             (variables, SimpleNamespace(prompt_tokens=0, count_tokens=len)),
         ),
     ):
-        await tool._prepare_prediction("gpt-4o")
+        await command._prepare_prediction("gpt-4o")
 
 
 @pytest.fixture
@@ -603,9 +466,9 @@ def published_describe():
 async def test_describe_progress_comment_reports_each_settled_chunk(published_describe):
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool)
+    await _run_chunked_describe(command)
 
     assert edits == [
         "Preparing PR description... analyzed 1 of 2 chunks",
@@ -617,15 +480,15 @@ async def test_describe_progress_comment_reports_each_settled_chunk(published_de
 async def test_describe_progress_comment_reports_a_failed_chunk(published_describe):
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [RuntimeError("model refused"), _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [RuntimeError("model refused"), _DESCRIBE_CHUNK])
 
     # One chunk fails and one succeeds; /describe retains the successful chunks,
     # so the run completes and the progress line reports the failed count.
-    await _run_chunked_describe(tool)
+    await _run_chunked_describe(command)
 
     assert edits
     assert any("1 chunk failed" in body for body in edits)
-    assert tool.description_failed_chunk_count == 1
+    assert command.description_failed_chunk_count == 1
 
 
 @pytest.mark.asyncio
@@ -633,12 +496,12 @@ async def test_describe_progress_is_skipped_when_the_provider_cannot_edit(publis
     provider, edits = _review_progress_editor(is_supported=lambda _capability: False)
     del provider.update_check_run_progress
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool)
+    await _run_chunked_describe(command)
 
     assert edits == []
-    assert tool._chunk_progress is None
+    assert command._chunk_progress is None
 
 
 @pytest.mark.asyncio
@@ -649,12 +512,12 @@ async def test_describe_progress_falls_back_to_the_check_run_sink(published_desc
     provider.update_check_run_progress.side_effect = (
         lambda line: check_run_lines.append(line) or True)
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool)
+    await _run_chunked_describe(command)
 
     assert edits == []
-    assert tool._chunk_progress is not None
+    assert command._chunk_progress is not None
     assert check_run_lines == ["analyzed 1 of 2 chunks", "analyzed 2 of 2 chunks"]
 
 
@@ -704,43 +567,24 @@ async def test_a_failing_check_run_update_never_breaks_the_run(published_review)
 
 
 @pytest.mark.asyncio
-async def test_auto_suggestions_anchor_the_check_run_reporter(published_suggestions):
-    settings = get_settings()
-    settings.set("config.publish_output", True)
-    settings.set("config.publish_output_progress", True)
-    settings.set("config.is_auto_command", True)
-    tool = _make_suggestion_tool(MagicMock(), [])
-    seen = []
-
-    async def capture(*_args, **_kwargs):
-        seen.append(tool._progress_base_body)
-        return {"code_suggestions": []}
-
-    with patch("pr_agent.tools.pr_code_suggestions.retry_with_fallback_models", side_effect=capture):
-        await tool.run()
-
-    assert seen == ["Preparing suggestions..."]
-
-
-@pytest.mark.asyncio
 async def test_describe_progress_is_skipped_when_progress_output_is_off(published_describe):
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool, publish_output_progress=False)
+    await _run_chunked_describe(command, publish_output_progress=False)
 
     assert edits == []
-    assert tool._chunk_progress is None
+    assert command._chunk_progress is None
 
 
 @pytest.mark.asyncio
 async def test_describe_progress_reports_sync_chunk_settlement(published_describe):
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool, async_ai_calls=False)
+    await _run_chunked_describe(command, async_ai_calls=False)
 
     assert edits == [
         "Preparing PR description... analyzed 1 of 2 chunks",
@@ -753,11 +597,11 @@ async def test_describe_fallback_attempt_restores_the_placeholder(published_desc
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
     error = RuntimeError("model refused")
-    tool = _make_describe_tool(provider, [error, error, _DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [error, error, _DESCRIBE_CHUNK, _DESCRIBE_CHUNK])
 
     with pytest.raises(RuntimeError):
-        await _run_chunked_describe(tool)
-    await _run_chunked_describe(tool)
+        await _run_chunked_describe(command)
+    await _run_chunked_describe(command)
 
     assert edits[3:] == [
         DESCRIBE_PROGRESS_COMMENT,
@@ -770,136 +614,8 @@ async def test_describe_fallback_attempt_restores_the_placeholder(published_desc
 async def test_describe_progress_is_skipped_for_a_single_chunk(published_describe):
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
-    tool = _make_describe_tool(provider, [_DESCRIBE_CHUNK])
+    command = _make_describe_command(provider, [_DESCRIBE_CHUNK])
 
-    await _run_chunked_describe(tool, chunk_count=1)
-
-    assert edits == []
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_is_skipped_for_a_single_chunk(published_suggestions):
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK])
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    await _run_chunked_suggestions(tool, chunk_count=1)
-
-    # A single chunk has no progress worth an extra provider write.
-    assert edits == []
-    assert tool.total_chunk_count == 1
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_counts_an_unparseable_chunk(published_suggestions):
-    """The footer counts parse failures, so the progress line has to count them too."""
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-    original = tool._get_prediction
-
-    async def with_unparseable_chunk(model, numbered, unnumbered):
-        if numbered == "chunk-1":
-            return tool._prepare_pr_code_suggestions("code_suggestions: 5")
-        return await original(model, numbered, unnumbered)
-
-    tool._get_prediction = with_unparseable_chunk
-
-    await _run_chunked_suggestions(tool)
-
-    assert tool.parse_failure_count == 1
-    assert tool.failed_chunk_count == 1
-    assert edits[-1].splitlines()[-1] == "analyzed 3 of 3 chunks, 1 chunk failed"
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_extends_the_total_per_fallback_round(published_suggestions):
-    """A chunk that fails in one round and succeeds in the next counts every retry it costs."""
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(
-        provider,
-        [_SUGGESTION_CHUNK, RuntimeError("model refused"), _SUGGESTION_CHUNK,
-         RuntimeError("model refused"), _SUGGESTION_CHUNK],
-    )
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    await _run_chunked_suggestions(
-        tool,
-        fallback_chain=[("gpt-4o", None), ("gpt-4.1", None), ("gpt-4.1-mini", None)],
-    )
-
-    assert tool.failed_chunk_count == 0
-    # 3 chunks plus one retry in each of two fallback rounds. Extending the total only once
-    # up front would clamp the display while a retry was still running.
-    assert edits[-1].splitlines()[-1] == "analyzed 5 of 5 chunks"
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_resets_between_outer_model_attempts(published_suggestions):
-    """A fallback preparation rewrites the placeholder before it reports new counts."""
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(
-        provider, [RuntimeError("model refused")] * 3 + [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    with pytest.raises(RuntimeError):
-        await _run_chunked_suggestions(tool)
-    edits.clear()
-    await _run_chunked_suggestions(tool)
-
-    assert edits[0] == tool.progress
-    assert [body.splitlines()[-1] for body in edits[1:]] == [
-        "analyzed 1 of 3 chunks",
-        "analyzed 2 of 3 chunks",
-        "analyzed 3 of 3 chunks",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_is_skipped_when_the_provider_cannot_edit(published_suggestions):
-    provider, edits = _review_progress_editor(
-        is_supported=lambda capability: capability == "gfm_markdown")
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    await _run_chunked_suggestions(tool)
+    await _run_chunked_describe(command, chunk_count=1)
 
     assert edits == []
-    assert tool.total_chunk_count == 3
-
-
-@pytest.mark.asyncio
-async def test_suggestion_progress_is_skipped_when_no_comment_was_published(published_suggestions):
-    """An auto command publishes no progress comment, so there is nothing to rewrite."""
-    provider, edits = _review_progress_editor()
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = None
-    tool.progress_response = None
-
-    await _run_chunked_suggestions(tool)
-
-    assert edits == []
-    assert tool.total_chunk_count == 3
-
-
-@pytest.mark.asyncio
-async def test_a_failing_suggestion_progress_edit_does_not_affect_the_result(published_suggestions):
-    provider = MagicMock()
-    provider.should_publish_improve_as_thread.return_value = False
-    provider.edit_comment.side_effect = RuntimeError("rate limited")
-    provider.is_supported.side_effect = lambda capability: capability in {
-        "edit_comment", "remove_comment"}
-    tool = _make_suggestion_tool(provider, [_SUGGESTION_CHUNK] * 3)
-    tool._progress_base_body = tool.progress
-    tool.progress_response = SimpleNamespace(id=1, body=tool.progress)
-
-    data = await _run_chunked_suggestions(tool)
-
-    assert data == {"code_suggestions": []}
-    assert tool.total_chunk_count == 3
-    assert tool.failed_chunk_count == 0

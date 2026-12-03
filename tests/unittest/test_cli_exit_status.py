@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ _CONSOLE_SCRIPT_FALLBACK = (
     "import sys; from pr_agent.cli import run; sys.exit(run())"
 )
 _SETTINGS_KEYS = [
-    "config.propagate_tool_errors",
+    "config.propagate_command_errors",
     "config.cli_mode",
     "config.config_branch",
     "config.extra_config_url",
@@ -37,9 +38,9 @@ def restore_cli_settings():
         settings.set(key, value)
 
 
-def _run_with_result(monkeypatch, result, *, propagate_tool_errors, recorded_failure=False):
+def _run_with_result(monkeypatch, result, *, propagate_command_errors, recorded_failure=False):
     fake_settings = SimpleNamespace(
-        config={"propagate_tool_errors": propagate_tool_errors},
+        config={"propagate_command_errors": propagate_command_errors},
         litellm={},
         set=MagicMock(),
     )
@@ -63,11 +64,11 @@ def _run_with_result(monkeypatch, result, *, propagate_tool_errors, recorded_fai
 
 
 @pytest.mark.parametrize(
-    ("request_result", "propagate_tool_errors", "expected_status", "prints_help"),
+    ("request_result", "propagate_command_errors", "expected_status", "prints_help"),
     [
         (True, False, None, False),
         (True, True, None, False),
-        (False, False, None, True),
+        (False, False, 1, True),
         (False, True, 1, True),
         (None, True, None, True),
         (0, True, None, True),
@@ -77,14 +78,14 @@ def test_run_maps_request_result_to_status(
     monkeypatch,
     capsys,
     request_result,
-    propagate_tool_errors,
+    propagate_command_errors,
     expected_status,
     prints_help,
 ):
     status = _run_with_result(
         monkeypatch,
         request_result,
-        propagate_tool_errors=propagate_tool_errors,
+        propagate_command_errors=propagate_command_errors,
     )
 
     assert status == expected_status
@@ -92,17 +93,17 @@ def test_run_maps_request_result_to_status(
 
 
 @pytest.mark.parametrize(
-    ("propagate_tool_errors", "expected_status"),
+    ("propagate_command_errors", "expected_status"),
     [
-        (False, None),
+        (False, 1),
         (True, 1),
     ],
 )
-def test_run_maps_recorded_tool_failure_to_status(monkeypatch, propagate_tool_errors, expected_status):
+def test_run_maps_recorded_command_failure_to_status(monkeypatch, propagate_command_errors, expected_status):
     status = _run_with_result(
         monkeypatch,
         True,
-        propagate_tool_errors=propagate_tool_errors,
+        propagate_command_errors=propagate_command_errors,
         recorded_failure=True,
     )
 
@@ -113,24 +114,24 @@ def test_run_does_not_inherit_caller_or_previous_command_failure(monkeypatch):
     def run_commands():
         init_run_details()
         record_command_failure()
-        assert _run_with_result(monkeypatch, True, propagate_tool_errors=True) is None
+        assert _run_with_result(monkeypatch, True, propagate_command_errors=True) is None
         assert _run_with_result(
-            monkeypatch, True, propagate_tool_errors=True, recorded_failure=True
+            monkeypatch, True, propagate_command_errors=True, recorded_failure=True
         ) == 1
-        assert _run_with_result(monkeypatch, True, propagate_tool_errors=True) is None
+        assert _run_with_result(monkeypatch, True, propagate_command_errors=True) is None
 
     copy_context().run(run_commands)
 
 
 def test_run_reads_effective_setting_after_dispatch(monkeypatch):
     fake_settings = SimpleNamespace(
-        config={"propagate_tool_errors": False},
+        config={"propagate_command_errors": False},
         litellm={},
         set=MagicMock(),
     )
 
     async def fake_handle_request(*_args, **_kwargs):
-        fake_settings.config["propagate_tool_errors"] = True
+        fake_settings.config["propagate_command_errors"] = True
         return False
 
     monkeypatch.setattr(cli, "get_settings", lambda: fake_settings)
@@ -148,7 +149,7 @@ def test_run_reads_effective_setting_after_dispatch(monkeypatch):
 def test_run_drains_callbacks_before_returning_failure_status(monkeypatch):
     events = []
     fake_settings = SimpleNamespace(
-        config={"propagate_tool_errors": True},
+        config={"propagate_command_errors": True},
         litellm={},
         set=MagicMock(),
     )
@@ -181,7 +182,7 @@ def test_run_drains_callbacks_before_returning_failure_status(monkeypatch):
     [
         (False, True, 1),
         (True, None, 1),
-        (True, False, None),
+        (True, False, 1),
     ],
 )
 @pytest.mark.parametrize("recorded_failure", [False, True])
@@ -202,21 +203,21 @@ def test_real_request_failure_uses_effective_propagation_setting(
             pass
 
         async def run(self):
-            events.append("tool")
+            events.append("command")
             assert (
-                get_settings().config.get("propagate_tool_errors")
+                get_settings().config.get("propagate_command_errors")
                 is expected_effective_value
             )
             if recorded_failure:
                 record_command_failure()
                 return
-            raise RuntimeError("controlled tool failure")
+            raise RuntimeError("controlled command failure")
 
     async def fake_drain(*_args, **_kwargs):
         events.append("callbacks")
 
     def fake_apply_repo_settings(*_args, **_kwargs):
-        get_settings().set("CONFIG.PROPAGATE_TOOL_ERRORS", repo_value)
+        get_settings().set("CONFIG.PROPAGATE_COMMAND_ERRORS", repo_value)
 
     monkeypatch.setitem(pr_agent_module.command2class, "review", FailingReview)
     monkeypatch.setattr(pr_agent_module, "enforce_request_policy", lambda _url: None)
@@ -231,13 +232,13 @@ def test_real_request_failure_uses_effective_propagation_setting(
         "review",
     ]
     if cli_value is not None:
-        inargs.append(f"--config.propagate_tool_errors={str(cli_value).lower()}")
+        inargs.append(f"--config.propagate_command_errors={str(cli_value).lower()}")
 
     status = cli.run(inargs=inargs)
 
     events.append(f"status:{status}")
     assert events == [
-        "tool",
+        "command",
         "telemetry",
         "callbacks",
         f"status:{expected_status}",
@@ -247,12 +248,12 @@ def test_real_request_failure_uses_effective_propagation_setting(
 @pytest.mark.parametrize(
     ("baseline", "override_source", "override", "first_succeeds", "expected_statuses"),
     [
-        (False, "repository", True, False, [1, None]),
-        (False, "command", True, False, [1, None]),
-        (True, "repository", False, False, [None, 1]),
-        (True, "command", False, False, [None, 1]),
-        (False, "repository", True, True, [None, None]),
-        (False, "command", True, True, [None, None]),
+        (False, "repository", True, False, [1, 1]),
+        (False, "command", True, False, [1, 1]),
+        (True, "repository", False, False, [1, 1]),
+        (True, "command", False, False, [1, 1]),
+        (False, "repository", True, True, [None, 1]),
+        (False, "command", True, True, [None, 1]),
         (True, "repository", False, True, [None, 1]),
         (True, "command", False, True, [None, 1]),
     ],
@@ -268,7 +269,7 @@ def test_run_restores_propagation_setting_between_invocations(
     from pr_agent.agent import pr_agent as pr_agent_module
 
     settings = get_settings()
-    settings.set("CONFIG.PROPAGATE_TOOL_ERRORS", baseline)
+    settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", baseline)
     apply_calls = 0
     observed_values = []
     request_results = iter([first_succeeds, False])
@@ -278,15 +279,15 @@ def test_run_restores_propagation_setting_between_invocations(
             pass
 
         async def run(self):
-            observed_values.append(get_settings().config.get("propagate_tool_errors"))
+            observed_values.append(get_settings().config.get("propagate_command_errors"))
             if next(request_results):
                 return
-            raise RuntimeError("controlled tool failure")
+            raise RuntimeError("controlled command failure")
 
     def fake_apply_repo_settings(*_args, **_kwargs):
         nonlocal apply_calls
         if override_source == "repository" and apply_calls == 0:
-            get_settings().set("CONFIG.PROPAGATE_TOOL_ERRORS", override)
+            get_settings().set("CONFIG.PROPAGATE_COMMAND_ERRORS", override)
         apply_calls += 1
 
     monkeypatch.setitem(pr_agent_module.command2class, "review", ControlledReview)
@@ -298,7 +299,7 @@ def test_run_restores_propagation_setting_between_invocations(
 
     first_inargs = ["--pr_url=https://example.com/org/repo/pull/1", "review"]
     if override_source == "command":
-        first_inargs.append(f"--config.propagate_tool_errors={str(override).lower()}")
+        first_inargs.append(f"--config.propagate_command_errors={str(override).lower()}")
 
     statuses = [
         cli.run(inargs=first_inargs),
@@ -307,15 +308,15 @@ def test_run_restores_propagation_setting_between_invocations(
 
     assert observed_values == [override, baseline]
     assert statuses == expected_statuses
-    assert settings.config.get("propagate_tool_errors") is baseline
+    assert settings.config.get("propagate_command_errors") is baseline
 
 
 def test_run_restores_propagation_setting_when_callback_drain_raises(monkeypatch):
     settings = get_settings()
-    settings.set("CONFIG.PROPAGATE_TOOL_ERRORS", False)
+    settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
 
     async def fake_handle_request(*_args, **_kwargs):
-        get_settings().set("CONFIG.PROPAGATE_TOOL_ERRORS", True)
+        get_settings().set("CONFIG.PROPAGATE_COMMAND_ERRORS", True)
         return False
 
     async def failing_drain(*_args, **_kwargs):
@@ -333,11 +334,11 @@ def test_run_restores_propagation_setting_when_callback_drain_raises(monkeypatch
     with pytest.raises(RuntimeError, match="controlled callback failure"):
         cli.run(inargs=["--pr_url=https://example.com/org/repo/pull/1", "review"])
 
-    assert settings.config.get("propagate_tool_errors") is False
+    assert settings.config.get("propagate_command_errors") is False
 
 
 def test_run_scopes_settings_and_target_caches_between_invocations(monkeypatch):
-    expected_target_caches = ("git_provider", "repo_settings", "git_files", "diff_files")
+    expected_target_caches = ("git_provider", "repo_settings", "git_files", "diff_files", "extra_config_payloads")
     outer_settings = copy.deepcopy(global_settings)
     outer_settings.set("CONFIG.GIT_PROVIDER", "github")
     outer_context = {
@@ -348,6 +349,7 @@ def test_run_scopes_settings_and_target_caches_between_invocations(monkeypatch):
         "repo_settings": "outer-settings",
         "git_files": ["outer.py"],
         "diff_files": ["outer.diff"],
+        "extra_config_payloads": {"https://config.example.test/shared.toml": b"outer-payload"},
     }
     seen = []
 
@@ -396,6 +398,77 @@ def test_run_without_a_target_does_not_enter_settings_scope(monkeypatch, capsys)
 
     assert cli.run(inargs=["review"]) is None
     assert "usage:" in capsys.readouterr().out
+
+
+_MISPLACED_PR_URL = "--pr_url must appear before the command (for example: --pr_url=<URL> review)"
+_MISPLACED_ISSUE_URL = "--issue_url must appear before the command (for example: --issue_url=<URL> similar_issue)"
+_MISPLACED_STDIN = "--stdin must appear before the command (for example: --stdin review)"
+_MISPLACED_DIFF_FILE = "--diff-file must appear before the command (for example: --diff-file=<path> review)"
+
+
+@pytest.mark.parametrize(
+    ("inargs", "message"),
+    [
+        (["review", "--pr_url=https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        (["review", "--pr_url", "https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        (["similar_issue", "--issue_url=https://example.com/org/repo/issues/1"], _MISPLACED_ISSUE_URL),
+        (["review", "--stdin"], _MISPLACED_STDIN),
+        (["review", "--diff-file=changes.diff"], _MISPLACED_DIFF_FILE),
+        (
+            ["review", "--pr_reviewer.extra_instructions=x", "--pr_url=https://example.com/org/repo/pull/1"],
+            _MISPLACED_PR_URL,
+        ),
+        # An abbreviation argparse accepts before the command is recognised after it too.
+        (["review", "--pr", "https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        # The first misplaced target option is the one reported.
+        (["review", "--stdin", "--pr_url=https://example.com/org/repo/pull/1"], _MISPLACED_STDIN),
+    ],
+)
+def test_run_rejects_target_option_after_command(monkeypatch, capsys, inargs, message):
+    def fail_if_entered():
+        pytest.fail("a misplaced target option must not enter the mutation scope")
+
+    async def fail_if_dispatched(*_args, **_kwargs):
+        pytest.fail("a misplaced target option must not dispatch a request")
+
+    monkeypatch.setattr(cli, "_cli_settings_scope", fail_if_entered)
+    monkeypatch.setattr(
+        cli,
+        "PRAgent",
+        lambda: SimpleNamespace(handle_request=fail_if_dispatched),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(inargs=inargs)
+
+    assert exc_info.value.code == 2
+    assert f"error: {message}\n" in capsys.readouterr().err
+
+
+def test_run_forwards_target_option_text_after_correct_target(monkeypatch):
+    seen = []
+
+    async def recording_handle_request(target, request, notify=None):
+        seen.append((target, request))
+        return True
+
+    monkeypatch.setattr(
+        cli,
+        "PRAgent",
+        lambda: SimpleNamespace(handle_request=recording_handle_request),
+    )
+    monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
+    monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: False)
+
+    status = cli.run(
+        inargs=["--pr_url=https://example.com/org/repo/pull/1", "ask", "why", "--pr_url", "matters"]
+    )
+
+    assert status is None
+    assert len(seen) == 1
+    target, request = seen[0]
+    assert target == "https://example.com/org/repo/pull/1"
+    assert request == ["ask", "why", "--pr_url", "matters"]
 
 
 @pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
@@ -492,7 +565,7 @@ from pr_agent.config_loader import get_settings
 
 async def controlled_handle_request(self, pr_url, request, notify=None):
     get_settings().set(
-        \"CONFIG.PROPAGATE_TOOL_ERRORS\",
+        \"CONFIG.PROPAGATE_COMMAND_ERRORS\",
         os.environ.get(\"PR_AGENT_TEST_PROPAGATE\") == \"true\",
     )
     result = os.environ.get(\"PR_AGENT_TEST_RESULT\")
@@ -514,27 +587,10 @@ PRAgent.handle_request = controlled_handle_request
     return env
 
 
-@pytest.mark.parametrize(
-    ("request_result", "propagate_tool_errors", "expected_status"),
-    [
-        ("false", "true", 1),
-        ("false", "false", 0),
-    ],
-)
-def test_process_entrypoints_map_request_status(
-    process_entrypoints,
-    controlled_process_env,
-    request_result,
-    propagate_tool_errors,
-    expected_status,
-):
-    env = controlled_process_env.copy()
-    env["PR_AGENT_TEST_RESULT"] = request_result
-    env["PR_AGENT_TEST_PROPAGATE"] = propagate_tool_errors
-
-    for entrypoint in process_entrypoints:
+def _run_process_entrypoints(entrypoints, args, env):
+    def run(entrypoint):
         completed = subprocess.run(
-            [*entrypoint, "--pr_url=https://example.com/org/repo/pull/1", "review"],
+            [*entrypoint, *args],
             cwd=Path(__file__).parents[2],
             env=env,
             capture_output=True,
@@ -542,7 +598,34 @@ def test_process_entrypoints_map_request_status(
             timeout=30,
             check=False,
         )
+        return entrypoint, completed
 
+    # Keep each CLI invocation in a fresh process; limit simultaneous startups
+    # to avoid excessive memory use on CI runners.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        return list(executor.map(run, entrypoints))
+
+
+@pytest.mark.parametrize(
+    ("request_result", "propagate_command_errors", "expected_status"),
+    [
+        ("false", "true", 1),
+        ("false", "false", 1),
+    ],
+)
+def test_process_entrypoints_map_request_status(
+    process_entrypoints,
+    controlled_process_env,
+    request_result,
+    propagate_command_errors,
+    expected_status,
+):
+    env = controlled_process_env.copy()
+    env["PR_AGENT_TEST_RESULT"] = request_result
+    env["PR_AGENT_TEST_PROPAGATE"] = propagate_command_errors
+
+    args = ["--pr_url=https://example.com/org/repo/pull/1", "review"]
+    for entrypoint, completed in _run_process_entrypoints(process_entrypoints, args, env):
         assert completed.returncode == expected_status, (
             entrypoint,
             completed.stdout,
@@ -554,19 +637,24 @@ def test_process_entrypoints_preserve_argparse_status(
     argparse_entrypoints,
     controlled_process_env,
 ):
-    for entrypoint in argparse_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "not-a-command"],
-            cwd=Path(__file__).parents[2],
-            env=controlled_process_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["not-a-command"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
         assert completed.returncode == 2, (
             entrypoint,
             completed.stdout,
             completed.stderr,
         )
+
+
+def test_process_entrypoints_reject_target_option_after_command(
+    argparse_entrypoints,
+    controlled_process_env,
+):
+    args = ["review", "--pr_url=https://example.com/org/repo/pull/1"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
+        assert completed.returncode == 2, (
+            entrypoint,
+            completed.stdout,
+            completed.stderr,
+        )
+        assert f"error: {_MISPLACED_PR_URL}" in completed.stderr, (entrypoint, completed.stderr)

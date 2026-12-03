@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Iterator, Optional
+from collections.abc import Iterator
+
+from pr_agent.algo.utils import iter_suggestion_blocks
 
 _MARKER_URL = r"https://github.com/The-PR-Agent/pr-agent"
 BODY_MARKER_RE = re.compile(
@@ -51,11 +53,14 @@ KEY_ISSUE_LOCATION_MARKER_RE = re.compile(
 )
 _MARKER_RES = (BODY_MARKER_RE, CODE_MARKER_RE, KEY_ISSUE_LOCATION_MARKER_RE)
 
+# Info string of the fix block a review finding carries when it is not committable. Its second word
+# keeps it apart from a code block in the finding's own text.
+TEXT_FIX_INFO = "text fix"
+
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
-_CODE_BLOCK_RE = re.compile(r"```suggestion[^\n]*\n(.*?)```", re.DOTALL)
-_DIFF_BLOCK_RE = re.compile(r"```diff[^\n]*\n(.*?)```", re.DOTALL)
+_DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
 
 
 def has_marker(body: str) -> bool:
@@ -92,7 +97,7 @@ def strip_markers(body: str) -> str:
     return _strip_markers(body)
 
 
-def _body_fingerprint(relevant_file: str, target_line_no, body: str, max_chars: Optional[int]) -> str:
+def _body_fingerprint(relevant_file: str, target_line_no, body: str, max_chars: int | None) -> str:
     normalised = _LEAD_RE.sub("", _strip_markers(body))
     normalised = _TAG_RE.sub("", normalised)
     normalised = _WS_RE.sub(" ", normalised).strip().lower()
@@ -120,7 +125,7 @@ def key_issue_location_fingerprint(fingerprint: str, start_line: int, end_line: 
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
-def code_fingerprint(relevant_file: str, target_line_no, body: str) -> Optional[str]:
+def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | None:
     code = extract_suggestion_code(body)
     if not code:
         return None
@@ -133,18 +138,22 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> Optional[
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
-def extract_suggestion_code(body: str) -> Optional[str]:
+def extract_suggestion_code(body: str) -> str | None:
     body = _strip_markers(body)
-    match = _CODE_BLOCK_RE.search(body)
-    if match:
-        return match.group(1).strip("\n")
-    diff_match = _DIFF_BLOCK_RE.search(body)
-    if diff_match:
-        return _reconstruct_improved_code(diff_match.group(1))
+    block = next(iter_suggestion_blocks(body), None)
+    if block is not None and block[2] is not None:
+        return block[2].strip("\n")
+    opener = _DIFF_OPEN_RE.search(body)
+    if opener:
+        closer = re.compile(
+            rf"^ {{0,3}}{opener.group(1)}`*[ \t]*\r?$", re.MULTILINE
+        ).search(body, opener.end())
+        if closer:
+            return _reconstruct_improved_code(body[opener.end():closer.start()])
     return None
 
 
-def _reconstruct_improved_code(diff_text: str) -> Optional[str]:
+def _reconstruct_improved_code(diff_text: str) -> str | None:
     """Rebuild the post-change code from a unified diff inside a ```diff fence.
 
     Context and added lines drop their leading space or ``+`` prefix and removed
@@ -168,76 +177,57 @@ def _render_marker(prefix: str, fingerprint: str, git_provider=None) -> str:
     return f"<!-- {prefix}: {fingerprint} -->"
 
 
-def build_markers(body_fp: str, code_fp: Optional[str], git_provider=None) -> str:
+def build_markers(body_fp: str, code_fp: str | None, git_provider=None) -> str:
     markers = [_render_marker("pr-agent-dedup", body_fp, git_provider)]
     if code_fp is not None:
         markers.append(_render_marker("pr-agent-dedup-code", code_fp, git_provider))
     return "\n".join(markers)
 
 
-def _append_markers(body: str, markers: str, max_chars: Optional[int]) -> str:
+def _append_markers(body: str, markers: str, max_chars: int | None) -> str:
     suffix = f"\n\n{markers}"
     if max_chars and len(body) + len(suffix) > max_chars:
         body = body[: max(0, max_chars - len(suffix))]
     return f"{body}{suffix}"
 
 
-def body_with_markers(body: str, body_fp: str, code_fp: "Optional[str]",
-                      max_chars: "Optional[int]" = None, git_provider=None) -> str:
+def body_with_markers(body: str, body_fp: str, code_fp: str | None,
+                      max_chars: int | None = None, git_provider=None) -> str:
     """Append the dedup marker(s) to a comment body. If max_chars is given and
     body + markers would exceed it, the body is clipped (never the markers) so
     the fingerprint marker always survives for the next run's scan."""
     return _append_markers(body, build_markers(body_fp, code_fp, git_provider), max_chars)
 
 
+def body_with_carried_markers(body: str, source: str, max_chars: int | None = None) -> str:
+    """Append the markers of *source* that *body* lacks, so a rewritten comment stays recognisable."""
+    found = []
+    for marker_re in _MARKER_RES:
+        for match in marker_re.finditer(source or ""):
+            if match.group(0) not in body and match.group(0) not in found:
+                found.append(match.group(0))
+    return _append_markers(body, "\n".join(found), max_chars) if found else body
+
+
 def key_issue_body_with_markers(body: str, body_fp: str, location_fp: str,
-                                max_chars: Optional[int] = None, git_provider=None) -> str:
+                                max_chars: int | None = None, git_provider=None) -> str:
     markers = (f"{build_markers(body_fp, None, git_provider)}\n"
                f"{_render_marker('pr-agent-key-issue-location', location_fp, git_provider)}")
     return _append_markers(body, markers, max_chars)
 
 
 def iter_existing_inline_comment_bodies(git_provider) -> Iterator[str]:
-    """Yield the body of every existing comment on the current PR/MR.
+    """Yield existing comment bodies through the provider's deduplication capability.
 
-    Providers with a persistent comment-body capability are handled through
-    that interface. The remaining legacy providers use their provider-specific
-    APIs; unsupported providers raise NotImplementedError so the store can
-    degrade to within-run dedup only.
+    Unsupported providers raise NotImplementedError so the store can degrade
+    to within-run dedup only.
     """
     persistent_bodies = getattr(git_provider, "get_persistent_comment_bodies", None)
-    if callable(persistent_bodies):
-        yield from persistent_bodies()
-        return
-
-    provider_name = type(git_provider).__name__
-    if provider_name == "GithubProvider":
-        for comment in git_provider.pr.get_comments():
-            yield getattr(comment, "body", "") or ""
-    elif provider_name == "GitLabProvider":
-        for discussion in git_provider.mr.discussions.list(get_all=True):
-            attrs = getattr(discussion, "attributes", None) or {}
-            for note in attrs.get("notes", []) or []:
-                if isinstance(note, dict):
-                    yield note.get("body", "") or ""
-        # The committable-suggestion fallback posts via mr.notes.create, which
-        # may not surface as a discussion; scan plain notes too so their markers
-        # are seen on later runs.
-        for note in git_provider.mr.notes.list(get_all=True):
-            yield getattr(note, "body", "") or ""
-        # gitlab.publish_code_suggestions_as_review queues suggestions as draft notes
-        # (invisible in the discussions/notes listings above until published). Scan
-        # them too, so a marker from a draft that's still pending - e.g. because a
-        # prior run's bulk-publish failed - is still seen, instead of being re-posted
-        # as a duplicate once it (or a fresh copy) is eventually published.
-        for draft in git_provider.mr.draft_notes.list(get_all=True):
-            yield getattr(draft, "note", "") or ""
-    elif provider_name == "AzureDevopsProvider":
-        yield from git_provider.get_persistent_comment_bodies()
-    else:
+    if not callable(persistent_bodies):
         raise NotImplementedError(
-            f"inline-comment dedup not implemented for {provider_name}"
+            f"inline-comment dedup not implemented for {type(git_provider).__name__}"
         )
+    yield from persistent_bodies()
 
 
 def can_verify_inline_comment_publication(git_provider) -> bool:
@@ -288,12 +278,12 @@ class InlineCommentStore:
     def load_failed(self) -> bool:
         return self._load_failed
 
-    def seen(self, fingerprint: Optional[str]) -> bool:
+    def seen(self, fingerprint: str | None) -> bool:
         if fingerprint is None:
             return False
         return fingerprint in self.load()
 
-    def add(self, fingerprint: Optional[str]) -> None:
+    def add(self, fingerprint: str | None) -> None:
         if fingerprint is not None:
             self._keys.add(fingerprint)
 
