@@ -23,6 +23,7 @@ from pr_agent.algo import (
     GPT6_MODELS_WITHOUT_NONE_EFFORT,
     token_budget,
 )
+from pr_agent.algo.ai_handlers.cloud_auth import PROVIDER_API_BASE_ENV_VARS
 
 # Environment variables that LiteLLMAIHandler.__init__ reads or mutates: the AWS
 # credential path (entered when AWS_USE_IMDS is set) writes the AWS_* variables,
@@ -106,6 +107,87 @@ async def _run(monkeypatch, model, openrouter, reasoning_effort="medium", custom
         handler = litellm_handler.LiteLLMAIHandler()
         await handler.chat_completion(model=model, system="sys", user="usr")
     return mock_call.call_args[1]
+
+
+class TestOpenRouterAttribution:
+    @pytest.fixture(autouse=True)
+    def _isolate_litellm(self, monkeypatch):
+        monkeypatch.setattr(litellm, "api_base", None)
+        monkeypatch.setattr(litellm, "headers", None)
+        monkeypatch.setattr(litellm, "get_secret", lambda name: None)
+
+    @staticmethod
+    def _headers(configured=None, params=None, provider="openrouter"):
+        handler = litellm_handler.LiteLLMAIHandler.__new__(litellm_handler.LiteLLMAIHandler)
+        handler._request_headers = configured if configured is not None else {}
+        return handler._finalize_provider_request_params(provider, params or {}).get("headers", {})
+
+    @pytest.mark.parametrize(
+        ("configured", "secrets", "site_url", "title"),
+        [
+            ({}, {}, "https://github.com/the-pr-agent/pr-agent", "PR-Agent"),
+            ({}, {"OR_SITE_URL": "https://site.example", "OR_APP_NAME": "Custom"},
+             "https://site.example", "Custom"),
+            ({"http-referer": "https://explicit.example", "x-title": "Legacy"},
+             {"OR_SITE_URL": "https://ignored.example", "OR_APP_NAME": "Ignored"},
+             "https://explicit.example", "Legacy"),
+            ({"X-Title": "Legacy", "x-OPENROUTER-title": "Modern"}, {},
+             "https://github.com/the-pr-agent/pr-agent", "Modern"),
+        ],
+    )
+    def test_defaults_and_overrides(self, monkeypatch, configured, secrets, site_url, title):
+        monkeypatch.setattr(litellm, "get_secret", lambda name: secrets.get(name))
+        original = configured.copy()
+        headers = self._headers(configured)
+        assert headers["HTTP-Referer"] == site_url
+        assert headers["X-OpenRouter-Title"] == headers["X-Title"] == title
+        assert set(headers) == {"HTTP-Referer", "X-OpenRouter-Title", "X-Title"}
+        assert configured == original
+
+    def test_request_headers_take_precedence_case_insensitively(self):
+        configured = {"HTTP-Referer": "https://config.example", "X-Title": "Configured", "X-Trace": "keep"}
+        params = {"headers": {"http-referer": "https://request.example", "x-openrouter-title": "Requested"}}
+        headers = self._headers(configured, params)
+        assert headers == {
+            "HTTP-Referer": "https://request.example",
+            "X-OpenRouter-Title": "Requested",
+            "X-Title": "Requested",
+            "X-Trace": "keep",
+        }
+
+    def test_other_providers_and_global_header_guard(self, monkeypatch):
+        # The routing guard reads the provider's api_base variables from the live
+        # environment and refuses the request when one is set and no api_base was
+        # resolved, so a developer shell that exports ANTHROPIC_BASE_URL (or
+        # ANTHROPIC_API_BASE) would fail this test. Clear them first.
+        for variable in PROVIDER_API_BASE_ENV_VARS["anthropic"]:
+            monkeypatch.delenv(variable, raising=False)
+        assert self._headers({"X-Trace": "keep"}, provider="anthropic") == {"X-Trace": "keep"}
+        monkeypatch.setattr(litellm, "headers", {"X-Global": "blocked"})
+        with pytest.raises(ValueError, match="process-wide LiteLLM headers fallback"):
+            self._headers()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "custom_llm_provider"),
+        [("openrouter/z-ai/glm-5.2", ""), ("z-ai/glm-5.2", "openrouter")],
+    )
+    async def test_chat_and_probe(self, monkeypatch, model, custom_llm_provider):
+        monkeypatch.setattr(
+            litellm_handler, "get_settings",
+            lambda: _make_settings(custom_llm_provider=custom_llm_provider),
+        )
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as call:
+            call.return_value = _mock_response()
+            handler = litellm_handler.LiteLLMAIHandler()
+            await handler.chat_completion(model=model, system="sys", user="usr")
+            await handler.probe_completion(model, max_tokens=8, _completion=call)
+
+        assert call.call_count == 2
+        for request in call.call_args_list:
+            headers = request.kwargs["headers"]
+            assert headers["HTTP-Referer"] == "https://github.com/the-pr-agent/pr-agent"
+            assert headers["X-OpenRouter-Title"] == headers["X-Title"] == "PR-Agent"
 
 
 class TestOpenRouterControls:
@@ -298,6 +380,9 @@ class TestOpenRouterControls:
         [
             "openrouter/google/gemini-3.7-flash",
             "openrouter/google/gemini-3.8-flash:nitro",
+            "openrouter/google/gemini-4-argon",
+            "openrouter/google/gemini-4-hydrogen",
+            "openrouter/google/gemini-4-hydrogen:nitro",
         ],
     )
     async def test_gemini_none_uses_low_reasoning_floor(self, monkeypatch, model):
@@ -305,20 +390,101 @@ class TestOpenRouterControls:
         assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
 
     @pytest.mark.asyncio
-    async def test_gemini_inherited_none_uses_low_reasoning_floor(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("model", "global_effort", "expected_effort"),
+        [
+            ("openrouter/google/gemini-3.7-flash", "none", "low"),
+            ("openrouter/google/gemini-4-argon", "none", "low"),
+            ("openrouter/google/gemini-4-argon:nitro", "xhigh", "high"),
+            ("openrouter/google/gemini-4-argon:floor", "max", "high"),
+            ("openrouter/google/gemini-4-hydrogen", "none", "low"),
+            ("openrouter/google/gemini-4-hydrogen:nitro", "minimal", "low"),
+            ("openrouter/google/gemini-4-hydrogen:nitro", "xhigh", "xhigh"),
+            ("openrouter/google/gemini-4-hydrogen:floor", "max", "xhigh"),
+        ],
+    )
+    async def test_gemini_inherited_effort_uses_bounds(self, monkeypatch, model, global_effort, expected_effort):
         kwargs = await _run(
             monkeypatch,
-            "openrouter/google/gemini-3.7-flash",
+            model,
             {},
-            reasoning_effort="none",
+            reasoning_effort=global_effort,
         )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
+        assert kwargs["extra_body"]["reasoning"] == {"effort": expected_effort}
 
     @pytest.mark.asyncio
-    async def test_gemini_explicit_minimal_is_preserved(self, monkeypatch):
+    async def test_gemini_google_probe_respects_custom_llm_provider_override(self, monkeypatch):
+        openrouter_kwargs = await _run(
+            monkeypatch,
+            "openrouter/google/gemini-4-hydrogen",
+            {},
+            reasoning_effort="xhigh",
+        )
+        assert openrouter_kwargs["extra_body"]["reasoning"] == {"effort": "xhigh"}
+
+        overridden_kwargs = await _run(
+            monkeypatch,
+            "openrouter/google/gemini-4-hydrogen",
+            {},
+            reasoning_effort="xhigh",
+            custom_llm_provider="ollama",
+        )
+        assert "reasoning_effort" not in overridden_kwargs
+        assert "extra_body" not in overridden_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "openrouter/google/gemini-1.5-pro",
+            "openrouter/google/gemini-3.1-pro",
+            "openrouter/google/gemini-omni-1.2-flash",
+        ],
+    )
+    async def test_unscoped_openrouter_google_models_do_not_inherit_effort(self, monkeypatch, model):
         kwargs = await _run(
             monkeypatch,
+            model,
+            {},
+            reasoning_effort="high",
+        )
+        assert "extra_body" not in kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "explicit_effort", "expected_effort"),
+        [
+            ("openrouter/google/gemini-3.7-flash", "xhigh", "high"),
+            ("openrouter/google/gemini-3.8-flash:nitro", "max", "high"),
+            ("openrouter/google/gemini-4-argon", "xhigh", "high"),
+            ("openrouter/google/gemini-4-argon:floor", "max", "high"),
+            ("openrouter/google/gemini-4-hydrogen", "xhigh", "xhigh"),
+            ("openrouter/google/gemini-4-hydrogen:nitro", "max", "xhigh"),
+        ],
+    )
+    async def test_gemini_explicit_upper_effort_clamps_to_ceiling(
+        self, monkeypatch, model, explicit_effort, expected_effort
+    ):
+        kwargs = await _run(
+            monkeypatch,
+            model,
+            {"reasoning_effort": explicit_effort},
+        )
+        assert kwargs["extra_body"]["reasoning"] == {"effort": expected_effort}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model",
+        [
             "openrouter/google/gemini-3.7-flash",
+            "openrouter/google/gemini-4-argon",
+            "openrouter/google/gemini-4-hydrogen",
+        ],
+    )
+    async def test_gemini_explicit_minimal_is_preserved(self, monkeypatch, model):
+        kwargs = await _run(
+            monkeypatch,
+            model,
             {"reasoning_effort": "minimal"},
         )
         assert kwargs["extra_body"]["reasoning"] == {"effort": "minimal"}
@@ -424,8 +590,13 @@ class TestOpenRouterControls:
         assert kwargs["extra_body"]["reasoning"] == {"enabled": False}
 
     @pytest.mark.asyncio
-    async def test_gemini_none_keeps_reasoning_budget(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/google/gemini-3.7-flash", {
+    @pytest.mark.parametrize("model", [
+        "openrouter/google/gemini-3.7-flash",
+        "openrouter/google/gemini-4-argon",
+        "openrouter/google/gemini-4-hydrogen",
+    ])
+    async def test_gemini_none_keeps_reasoning_budget(self, monkeypatch, model):
+        kwargs = await _run(monkeypatch, model, {
             "reasoning_effort": "none",
             "reasoning_max_tokens": 2048,
         })

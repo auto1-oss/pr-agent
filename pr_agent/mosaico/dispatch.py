@@ -12,11 +12,12 @@ Three paths:
 Inbound text may be a whole forwarded conversation, one part per turn: "{role}: {content}".
 
 Capture is DEFENSIVE everywhere: get_settings().get("data", {}).get("artifact", "")
-(several tool paths never set it, and handle_request swallows exceptions -> False).
-route_and_run NEVER raises; on failure/empty it returns an honest fallback string."""
+(several command paths never set it, and handle_request swallows exceptions -> False).
+route_and_run_result NEVER raises; on failure/empty it returns an honest fallback string."""
+import asyncio
 import re
 from collections import deque
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import aiohttp
 
@@ -124,7 +125,7 @@ def _routing_prefix(text: str) -> str:
     return text[:end]
 
 
-def _explicit_verb(text: str) -> Optional[str]:
+def _explicit_verb(text: str) -> str | None:
     """Return the first non-negated command, scanning each whitespace token once."""
     low = _routing_prefix(text).lower()
     prior_starts = deque(maxlen=4)
@@ -142,18 +143,6 @@ def _explicit_verb(text: str) -> Optional[str]:
 def _reads_as_question(text: str) -> bool:
     low = (text or "").lower()
     return "?" in low or bool(_QUESTION_OPENER_RE.match(low))
-
-
-def _detect_verb(text: str) -> str:
-    """Pick a verb from the text. Defaults to 'review'. 'ask' wins when the text reads
-    like a question and no other explicit verb is present."""
-    verb = _explicit_verb(text)
-    if verb:
-        return verb
-    # heuristic: a question mark or interrogative opener -> ask
-    if _reads_as_question(text):
-        return "ask"
-    return _DEFAULT_VERB
 
 
 def _resolve_verb(user_segments: list) -> str:
@@ -187,9 +176,48 @@ def _looks_like_diff(text: str) -> bool:
     return bool(_DIFF_FENCE_RE.search(text) or _DIFF_HEADER_RE.search(text) or _UNIFIED_HUNK_RE.search(text))
 
 
+def _diff_fence_opening(line: str) -> tuple[str, str] | None:
+    """Split a line ending in a ```diff fence into (text before the fence, the backticks)."""
+    head = line.rstrip()
+    if head[-4:].lower() != "diff":
+        return None
+    head = head[:-4].rstrip(" \t")
+    before = head.rstrip("`")
+    if len(head) - len(before) < 3:
+        return None
+    return before, head[len(before):]
+
+
+def _split_fenced_diffs(text: str) -> tuple[list[str], str]:
+    """Return the bodies of the ```diff blocks in text, and the text with those blocks replaced by a space.
+
+    A block closes only on a line of backticks at least as long as its opening fence. Diff lines start
+    with ' ', '+', '-' or '\\', so a ``` inside a changed or context line stays part of the diff.
+    An unclosed block is left in the text.
+    """
+    bodies, prose = [], []
+    body, fence, before_fence = None, "", ""
+    for line in text.splitlines(keepends=True):
+        if body is None:
+            opening = _diff_fence_opening(line)
+            if opening:
+                (before_fence, fence), body = opening, [line]
+            else:
+                prose.append(line)
+        elif (closing := line.rstrip()).startswith(fence) and not closing.strip("`"):
+            bodies.append("".join(body[1:]))
+            prose.extend((before_fence, " "))
+            body = None
+        else:
+            body.append(line)
+    if body is not None:
+        prose.extend(body)
+    return bodies, "".join(prose)
+
+
 def _extract_diff(text: str) -> str:
     """Return the unified-diff body, unwrapping a ```diff fence if present."""
-    fences = re.findall(r"```\s*diff\s*\n(.*?)```", text, re.IGNORECASE | re.DOTALL)
+    fences, _ = _split_fenced_diffs(text)
     if fences:
         return fences[-1]
     return text
@@ -201,8 +229,8 @@ def _diff_prose(text: str) -> str:
     default 'review' into 'ask'. A genuine question in the surrounding prose (e.g.
     'what changed here?') is preserved."""
     # Drop a fenced ```diff ... ``` block entirely.
-    without_fence = re.sub(r"```\s*diff\s*\n.*?```", " ", text, flags=re.IGNORECASE | re.DOTALL)
-    if without_fence != text:
+    fences, without_fence = _split_fenced_diffs(text)
+    if fences:
         return without_fence
     kept, in_diff = [], False
     for line in text.split("\n"):
@@ -232,11 +260,11 @@ def _error_fallback(verb: str) -> str:
 
 def _ask_needs_context_fallback() -> str:
     """Honest guidance for a context-free input (no PR URL, no diff). Every verb needs a
-    PR/diff to act on, so we return guidance rather than invoking a tool that would fail."""
+    PR/diff to act on, so we return guidance rather than invoking a command that would fail."""
     return "PR-Agent requires a PR URL or a supplied diff."
 
 
-async def _fetch_public_diff(pr_url: str) -> Optional[str]:
+async def _fetch_public_diff(pr_url: str) -> str | None:
     """Fetch the public unified diff for a GitHub/GitLab PR/MR URL by appending '.diff'.
     Returns the diff text, or None on any failure. No auth - public repos only. SSRF-guarded:
     https-only and the host (and every redirect hop) must resolve to public IPs; degrades to
@@ -245,7 +273,10 @@ async def _fetch_public_diff(pr_url: str) -> Optional[str]:
     headers = {"User-Agent": "pr-agent-mosaico"}
     try:
         timeout = aiohttp.ClientTimeout(total=_DIFF_FETCH_TIMEOUT_S)
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with (
+            asyncio.timeout(_DIFF_FETCH_TIMEOUT_S),
+            aiohttp.ClientSession(timeout=timeout, headers=headers) as session,
+        ):
             async def _consume(response, url):
                 if response.status != 200:
                     get_logger().info(f"MOSAICO: diff fetch {url} -> HTTP {response.status}")
@@ -287,19 +318,19 @@ def _pr_fetch_failed_fallback(pr_url: str) -> str:
 
 async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
     """Run a review/improve/describe verb via PRAgent.handle_request, defensively.
-    publish_output=false makes the tools render into get_settings().data instead of the real PR;
-    propagate_tool_errors makes them re-raise, so a failure cannot read back as an empty run."""
+    publish_output=false makes the commands render into get_settings().data instead of the real PR;
+    propagate_command_errors makes them re-raise, so a failure cannot read back as an empty run."""
     from pr_agent.agent.pr_agent import PRAgent
     settings = get_settings()
-    propagate_before = settings.get("CONFIG.PROPAGATE_TOOL_ERRORS", False)
+    propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
         ok = await PRAgent().handle_request(
             target,
             ["/" + verb, "--config.publish_output=false", "--config.publish_output_progress=false",
-             "--config.propagate_tool_errors=true"],
+             "--config.propagate_command_errors=true"],
         )
     finally:
-        settings.set("CONFIG.PROPAGATE_TOOL_ERRORS", propagate_before)
+        settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", propagate_before)
     if ok is RequestOutcome.SKIPPED:
         return RouteResult("Request ignored by policy.", ok=True)
     if ok is False:
@@ -313,14 +344,14 @@ async def _run_ask(target: str, question: str) -> "RouteResult":
     from pr_agent.agent.pr_agent import PRAgent
     settings = get_settings()
     settings.set("data.answer", "")
-    propagate_before = settings.get("CONFIG.PROPAGATE_TOOL_ERRORS", False)
+    propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
         ok = await PRAgent().handle_request(
             target, ["ask", encode_user_text_arg(question), "--config.publish_output=false",
-                     "--config.publish_output_progress=false", "--config.propagate_tool_errors=true"],
+                     "--config.publish_output_progress=false", "--config.propagate_command_errors=true"],
         )
     finally:
-        settings.set("CONFIG.PROPAGATE_TOOL_ERRORS", propagate_before)
+        settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", propagate_before)
     if ok is RequestOutcome.SKIPPED:
         return RouteResult("Request ignored by policy.", ok=True)
     if ok is False:
@@ -398,8 +429,3 @@ async def route_and_run_result(user_text: str, *, context_history: list[str] | N
     except Exception:
         get_logger().exception("MOSAICO: route_and_run_result failed")
         return RouteResult(_error_fallback("request"), ok=False)
-
-
-async def route_and_run(user_text: str) -> str:
-    """Back-compat string wrapper around route_and_run_result (preserves existing callers/tests)."""
-    return (await route_and_run_result(user_text)).text

@@ -56,7 +56,9 @@ def normalize_issue(issue: dict, findings_metadata: bool = False) -> dict | None
 
     if findings_metadata:
         confidence = normalize_enum_value(issue.get("confidence"), VALID_CONFIDENCE_VALUES)
-        if confidence:
+        if type(issue.get("confidence")) in (int, float):
+            normalized_issue["confidence"] = issue["confidence"]
+        elif confidence:
             normalized_issue["confidence"] = confidence
         else:
             normalized_issue.pop("confidence", None)

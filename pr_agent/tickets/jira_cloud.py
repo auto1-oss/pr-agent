@@ -2,7 +2,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import aiohttp
@@ -46,8 +46,8 @@ class JiraCloudAuth:
 @dataclass(frozen=True)
 class JiraTicketFetchResult:
     status: str
-    key: Optional[str] = None
-    ticket: Optional[Dict[str, Any]] = None
+    key: str | None = None
+    ticket: dict[str, Any] | None = None
     note: str = ""
 
 
@@ -77,7 +77,7 @@ def _build_jira_api_base_url(cloud_id: str) -> str:
     return f"https://api.atlassian.com/ex/jira/{cloud_id}"
 
 
-def _load_auth_from_env() -> Optional[JiraCloudAuth]:
+def _load_auth_from_env() -> JiraCloudAuth | None:
     base_url = _normalize_jira_base_url(os.getenv("JIRA_BASE_URL", ""))
     email = (os.getenv("JIRA_API_EMAIL", "") or "").strip()
     api_token = (os.getenv("JIRA_API_TOKEN", "") or "").strip()
@@ -139,7 +139,7 @@ def _has_any_jira_env() -> bool:
     )
 
 
-def extract_jira_ticket_key_from_pr_title(pr_title: str) -> Optional[str]:
+def extract_jira_ticket_key_from_pr_title(pr_title: str) -> str | None:
     if not pr_title:
         return None
     match = _TITLE_PREFIX_RE.match(pr_title.strip())
@@ -148,19 +148,18 @@ def extract_jira_ticket_key_from_pr_title(pr_title: str) -> Optional[str]:
     return match.group("key")
 
 
-def extract_jira_ticket_key_from_branch(branch: str) -> Optional[str]:
+def extract_jira_ticket_key_from_branch(branch: str) -> str | None:
     if not branch:
         return None
     branch = branch.strip()
-    if branch.startswith("refs/heads/"):
-        branch = branch[len("refs/heads/") :]
+    branch = branch.removeprefix("refs/heads/")
     match = _BRANCH_PREFIX_RE.match(branch)
     if not match:
         return None
     return match.group("key")
 
 
-def extract_jira_ticket_key(pr_title: str, branch: str) -> Optional[str]:
+def extract_jira_ticket_key(pr_title: str, branch: str) -> str | None:
     # precedence: PR title first, then branch
     return extract_jira_ticket_key_from_pr_title(pr_title) or extract_jira_ticket_key_from_branch(branch)
 
@@ -191,7 +190,7 @@ def _clip_text(text: str, limit: int = MAX_TICKET_CHARACTERS) -> str:
 
 def _adf_to_text(adf: Any) -> str:
     """Best-effort extraction of human-readable text from Atlassian Document Format (ADF)."""
-    parts: List[str] = []
+    parts: list[str] = []
 
     def walk(node: Any, depth: int = 0):
         if depth > 50:
@@ -229,8 +228,8 @@ def _jira_issue_url(base_url: str, key: str) -> str:
     return f"{base_url.rstrip('/')}/browse/{key}"
 
 
-def _extract_resource_urls(resources: Any) -> List[str]:
-    urls: List[str] = []
+def _extract_resource_urls(resources: Any) -> list[str]:
+    urls: list[str] = []
     if not isinstance(resources, list):
         return urls
     for resource in resources:
@@ -293,7 +292,7 @@ async def _extract_error_message(resp: aiohttp.ClientResponse) -> str:
     return _truncate_for_log(body)
 
 
-async def _discover_cloud_id(session: aiohttp.ClientSession, site_base_url: str) -> Optional[str]:
+async def _discover_cloud_id(session: aiohttp.ClientSession, site_base_url: str) -> str | None:
     discovery_url = "https://api.atlassian.com/oauth/token/accessible-resources"
     normalized_site_base_url = _normalize_jira_base_url(site_base_url)
     _get_logger().info(f"Discovering Jira cloud id for {normalized_site_base_url}")
@@ -324,7 +323,7 @@ async def _discover_cloud_id(session: aiohttp.ClientSession, site_base_url: str)
     return None
 
 
-async def _resolve_auth(session: aiohttp.ClientSession, auth: JiraCloudAuth) -> Optional[JiraCloudAuth]:
+async def _resolve_auth(session: aiohttp.ClientSession, auth: JiraCloudAuth) -> JiraCloudAuth | None:
     if auth.auth_mode == "scoped":
         # api_base_url and cloud_id are validated by _load_auth_from_env for scoped tokens.
         return auth
@@ -350,7 +349,7 @@ async def _resolve_auth(session: aiohttp.ClientSession, auth: JiraCloudAuth) -> 
     )
 
 
-async def _fetch_issue_json(session: aiohttp.ClientSession, auth: JiraCloudAuth, key: str) -> Optional[Dict[str, Any]]:
+async def _fetch_issue_json(session: aiohttp.ClientSession, auth: JiraCloudAuth, key: str) -> dict[str, Any] | None:
     url = f"{auth.api_base_url.rstrip('/')}/rest/api/3/issue/{key}"
     params = {
         "fields": "summary,description,labels,subtasks",
@@ -387,7 +386,7 @@ async def _fetch_issue_json(session: aiohttp.ClientSession, auth: JiraCloudAuth,
         return await resp.json()
 
 
-def _render_description_to_text(issue: Dict[str, Any]) -> str:
+def _render_description_to_text(issue: dict[str, Any]) -> str:
     rendered_fields = issue.get("renderedFields") or {}
     rendered_html = rendered_fields.get("description")
     if isinstance(rendered_html, str) and rendered_html.strip():
@@ -410,7 +409,7 @@ def _render_description_to_text(issue: Dict[str, Any]) -> str:
     return ""
 
 
-def _extract_labels(issue: Dict[str, Any]) -> str:
+def _extract_labels(issue: dict[str, Any]) -> str:
     fields = issue.get("fields") or {}
     labels = fields.get("labels") or []
     if not isinstance(labels, list):
@@ -418,13 +417,13 @@ def _extract_labels(issue: Dict[str, Any]) -> str:
     return ", ".join(str(label) for label in labels if label is not None)
 
 
-def _extract_subtasks_as_sub_issues(issue: Dict[str, Any], base_url: str, limit: int = 5) -> List[Dict[str, str]]:
+def _extract_subtasks_as_sub_issues(issue: dict[str, Any], base_url: str, limit: int = 5) -> list[dict[str, str]]:
     fields = issue.get("fields") or {}
     subtasks = fields.get("subtasks") or []
     if not isinstance(subtasks, list) or not subtasks:
         return []
 
-    sub_issues: List[Dict[str, str]] = []
+    sub_issues: list[dict[str, str]] = []
     for subtask in subtasks[:limit]:
         if not isinstance(subtask, dict):
             continue
@@ -475,7 +474,7 @@ async def fetch_jira_ticket_context(pr_title: str, branch: str) -> JiraTicketFet
         )
 
     timeout = aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT_SECONDS)
-    session_kwargs: Dict[str, Any] = {"timeout": timeout, "headers": {"Accept": "application/json"}}
+    session_kwargs: dict[str, Any] = {"timeout": timeout, "headers": {"Accept": "application/json"}}
     if auth.auth_mode in {"basic", "scoped"}:
         session_kwargs["auth"] = aiohttp.BasicAuth(login=auth.email, password=auth.api_token)
     else:
@@ -544,8 +543,3 @@ async def fetch_jira_ticket_context(pr_title: str, branch: str) -> JiraTicketFet
             key=key,
             note=_append_note(_build_ticket_compliance_note(key, "fetch_error"), mismatch_note),
         )
-
-
-async def try_fetch_jira_ticket(pr_title: str, branch: str) -> Optional[Dict[str, Any]]:
-    result = await fetch_jira_ticket_context(pr_title, branch)
-    return result.ticket

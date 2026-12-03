@@ -70,7 +70,7 @@ class TestJiraCloudFetch:
 
         assert jira_cloud._render_description_to_text(issue) == "Hello Jira"
 
-    def test_try_fetch_jira_ticket_maps_fields(self, monkeypatch):
+    def test_fetched_ticket_maps_fields(self, monkeypatch):
         monkeypatch.setenv("JIRA_BASE_URL", "https://example.atlassian.net/jira")
         monkeypatch.setenv("JIRA_API_EMAIL", "user@example.com")
         monkeypatch.setenv("JIRA_API_TOKEN", "token")
@@ -94,7 +94,7 @@ class TestJiraCloudFetch:
 
         monkeypatch.setattr(jira_cloud, "_fetch_issue_json", fake_fetch_issue_json)
 
-        ticket = asyncio.run(jira_cloud.try_fetch_jira_ticket("FAKE-1234 new feature", "MOCK-9999-ignored"))
+        ticket = asyncio.run(jira_cloud.fetch_jira_ticket_context("FAKE-1234 new feature", "MOCK-9999-ignored")).ticket
         assert ticket is not None
         assert ticket["ticket_id"] == "FAKE-1234"
         assert ticket["ticket_url"] == "https://example.atlassian.net/browse/FAKE-1234"
@@ -278,14 +278,14 @@ class TestJiraCloudFetch:
         assert result.ticket is None
         assert "configuration is missing" in result.note
 
-    def test_try_fetch_jira_ticket_returns_none_without_env(self, monkeypatch):
+    def test_fetched_ticket_returns_none_without_env(self, monkeypatch):
         monkeypatch.delenv("JIRA_BASE_URL", raising=False)
         monkeypatch.delenv("JIRA_API_EMAIL", raising=False)
         monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
         monkeypatch.delenv("JIRA_AUTH_TYPE", raising=False)
         monkeypatch.delenv("JIRA_CLOUD_ID", raising=False)
 
-        ticket = asyncio.run(jira_cloud.try_fetch_jira_ticket("FAKE-1234 new feature", "FAKE-1234-new"))
+        ticket = asyncio.run(jira_cloud.fetch_jira_ticket_context("FAKE-1234 new feature", "FAKE-1234-new")).ticket
         assert ticket is None
 
     def test_fetch_jira_ticket_context_returns_note_when_ticket_missing(self, monkeypatch):

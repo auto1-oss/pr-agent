@@ -25,31 +25,55 @@ class RequestOutcome(Enum):
         return False
 
 
-def enforce_request_policy(pr_url) -> bool:
+def enforce_request_policy(pr_url, provider=None) -> bool:
     # Keep the existing matching semantics as the single policy implementation.
-    from pr_agent.servers.utils import should_process_pr_logic
+    from pr_agent.servers.utils import (
+        _ignore_patterns,
+        get_include_pr_labels,
+        host_settings_unavailable,
+        should_process_pr_logic,
+    )
 
-    required = {field for field, rule in RULE_FIELDS.items() if get_settings().get(f"config.{rule}", [])}
+    # Repository loading can replay the frozen Host payload after webhook admission.
+    if get_settings().get("CONFIG.IS_AUTO_COMMAND", False) is True and host_settings_unavailable():
+        get_logger().warning("Request ignored: host settings could not be loaded")
+        return False
+
+    include_pr_labels = get_include_pr_labels()
+    # Read each rule as should_process_pr_logic does, so a numeric value such as 0 still requires its metadata.
+    required = {field for field, rule in RULE_FIELDS.items()
+                if _ignore_patterns(get_settings().get(f"config.{rule}", []))}
+    if include_pr_labels:
+        required.add("labels")
     is_auto_command = get_settings().get("config.is_auto_command", False)
-    # Explicit commands override title-based automation filters.
     if not is_auto_command:
         required.discard("title")
     if not required:
         return True
-    from pr_agent.git_providers import get_git_provider_with_context
+    from pr_agent.git_providers import get_git_provider, get_git_provider_with_context
 
     try:
-        provider = get_git_provider_with_context(pr_url)
+        # Reuse the provider only when it is exactly the selected class after repository settings.
+        if provider is None:
+            provider = get_git_provider_with_context(pr_url)
+        else:
+            provider_class = get_git_provider()
+            if type(provider) is not provider_class:
+                provider = provider_class(pr_url)
         metadata = provider.get_request_policy_metadata(required)
         if not is_auto_command:
             metadata = dict(metadata, title=None)
-        # Missing/None fields leave only their own rules unevaluated. The shared
-        # matcher keeps checking the other fields and retains its error fallback.
-        if not should_process_pr_logic(**metadata):
+        # Exclusion-only rules tolerate missing metadata. The opt-in label gate
+        # requires readable labels and re-raises matcher errors.
+        if not should_process_pr_logic(**metadata, raise_on_error=bool(include_pr_labels)):
             get_logger().info("Request ignored by policy")
             return False
     except Exception as error:
-        # Preserve webhook behavior: a provider hiccup must not suppress a review.
+        # A positive label gate cannot safely allow a request without label metadata.
+        if include_pr_labels:
+            get_logger().warning(f"Unable to verify required PR labels ({type(error).__name__}); skipping request")
+            return False
+        # Preserve the existing fail-open behavior for exclusion-only rules.
         get_logger().warning(f"Unable to evaluate request policy ({type(error).__name__}); continuing request")
     return True
 

@@ -10,10 +10,9 @@ from starlette_context import context as request_context
 from starlette_context import request_cycle_context
 
 import pr_agent.agent.pr_agent as pr_agent_module
-import pr_agent.git_providers as git_providers
-import pr_agent.servers.github_app as github_app
+import pr_agent.commands.pr_blocker_reviewer as blocker_module
 import pr_agent.servers.utils as servers_utils
-import pr_agent.tools.pr_blocker_reviewer as blocker_module
+from pr_agent import git_providers
 from pr_agent.algo.blocker_review import (
     BLOCKER_TYPES,
     MAX_EVIDENCE_NOTE_CHARS,
@@ -36,6 +35,7 @@ from pr_agent.config_loader import get_settings
 from pr_agent.config_security import PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION, is_repo_host_only_key
 from pr_agent.git_providers.git_provider import GitProvider
 from pr_agent.git_providers.github_provider import GithubProvider
+from pr_agent.servers import github_app
 
 from ._settings_helpers import restore_settings, snapshot_settings
 
@@ -214,7 +214,7 @@ class TestHiddenBlock:
                           blockers=[{"type": "defect", "text": "a --> b", "case": "c --!> d"}])
         body = render_comment(normalize_review(closers, {}, 5), "repo#1", HEAD, {"key": "ABC-1 --> x"})
         # The merge gate reads the block exactly like this: first marker, non-greedy up to the first closer.
-        match = re.search(re.escape("<!-- pr-agent-review") + r"\s*\n(.*?)-->", body, re.S)
+        match = re.search(re.escape("<!-- pr-agent-review") + r"\s*\n(.*?)-->", body, re.DOTALL)
         data = yaml.load(match.group(1), Loader=yaml.BaseLoader)
         assert data["changes"][0]["text"] == "route listener - -> SNS publisher"
         assert data["risk_reason"] == "queue - -!> topic" and data["undo"] == "restore - -> backup"
@@ -546,7 +546,7 @@ class TestKeyOff:
         (False, False, [], None),
         (False, True, ["/improve"], "configured"),
         (True, False, ["/improve"], ["/review"]),
-        (True, True, ["/review -i", "/improve"], ["/review", "/improve"]),
+        (True, True, ["/review -i", "/improve", "/describe"], ["/review", "/describe"]),
     ])
     def test_push_trigger(self, monkeypatch, settings_guard, blocker_mode, handle_push, push_commands, expected):
         monkeypatch.setattr(servers_utils, "_push_trigger_states_by_ttl", {})
@@ -710,12 +710,9 @@ class TestSettingsBoundaries:
 
 
 def test_auto_approve_stays_disabled():
-    import inspect
+    from pr_agent.commands.pr_reviewer import PRReviewer
 
-    from pr_agent.tools.pr_reviewer import PRReviewer
-    source = inspect.getsource(PRReviewer.run)
-    assert "# if isinstance(self.args, list) and self.args and self.args[0] == 'auto_approve':" in source
-    assert "\n            if isinstance(self.args, list) and self.args and self.args[0] == 'auto_approve'" not in source
+    assert PRReviewer._auto_approval_enabled() is False
 
 
 COMMENT = "https://github.com/o/r/pull/61#issuecomment-1"
@@ -797,7 +794,7 @@ class TestProof:
 
     def test_the_gate_reads_every_proof_value_as_a_string(self):
         body = render_comment(_proved_review(), "repo#61", HEAD, {"key": "ABC-123"})
-        match = re.search(re.escape("<!-- pr-agent-review") + r"\s*\n(.*?)-->", body, re.S)
+        match = re.search(re.escape("<!-- pr-agent-review") + r"\s*\n(.*?)-->", body, re.DOTALL)
         changes = yaml.load(match.group(1), Loader=yaml.BaseLoader)["changes"]
         assert changes[0]["evidence"] == {"status": "proven", "source": "description", "by": "alice",
                                           "by_author": "yes", "note": ""}

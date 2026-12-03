@@ -1,4 +1,4 @@
-import pr_agent.algo.review_output_filter as review_output_filter
+from pr_agent.algo import review_output_filter
 
 
 class TestReviewOutputFilter:

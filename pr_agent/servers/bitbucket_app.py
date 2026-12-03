@@ -22,6 +22,7 @@ from starlette_context.middleware import RawContextMiddleware
 
 from pr_agent.agent.pr_agent import PRAgent, prepare_command
 from pr_agent.agent.request_policy import RequestOutcome
+from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.git_providers.utils import apply_repo_settings
 from pr_agent.identity_providers import get_identity_provider
@@ -30,14 +31,19 @@ from pr_agent.log import LoggingFormat, get_logger, setup_logger
 from pr_agent.secret_providers import get_secret_provider, validate_secret_provider_setting
 from pr_agent.servers.request_body_limit import create_server_app
 from pr_agent.servers.utils import (
+    auto_feedback_disabled,
+    dedupe_review_commands,
+    get_include_pr_labels,
     get_pr_commands,
+    host_settings_unavailable,
     is_command_comment,
+    load_host_settings_for_webhook,
     payload_log_summary,
     push_trigger_slot,
     shared_should_process_pr_logic,
 )
 
-setup_logger(fmt=LoggingFormat.JSON, level=get_settings().get("CONFIG.LOG_LEVEL", "DEBUG"))
+setup_logger(fmt=LoggingFormat.JSON, level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
 router = APIRouter()
 
 
@@ -60,7 +66,11 @@ def _is_valid_client_key(client_key: str) -> bool:
 def _compute_qsh(method: str, path: str) -> str:
     """Compute the Atlassian Connect qsh for a request that carries no query string."""
     canonical_path = path.rstrip("/") or "/"
-    return hashlib.sha256(f"{method.upper()}&{canonical_path}&".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{method.upper()}&{canonical_path}&".encode()).hexdigest()
+
+
+def _bitbucket_client_secret_name(client_key: str) -> str:
+    return f"bitbucket-app-{hashlib.sha256(client_key.encode('utf-8')).hexdigest()}"
 
 
 def _get_request_timeout():
@@ -124,11 +134,12 @@ async def get_bearer_token(shared_secret: str, client_key: str):
 @router.get("/")
 async def handle_manifest(request: Request, response: Response):
     cur_dir = os.path.dirname(os.path.abspath(__file__))
-    manifest = open(os.path.join(cur_dir, "atlassian-connect.json"), "rt").read()
+    with open(os.path.join(cur_dir, "atlassian-connect.json")) as f:
+        manifest = f.read()
     try:
         manifest = manifest.replace("app_key", get_settings().bitbucket.app_key)
         manifest = manifest.replace("base_url", get_settings().bitbucket.base_url)
-    except:
+    except (AttributeError, TypeError):
         get_logger().error("Failed to replace api_key in Bitbucket manifest, trying to continue")
     manifest_obj = json.loads(manifest)
     return JSONResponse(manifest_obj)
@@ -209,11 +220,11 @@ async def _validate_time_from_last_commit_to_pr_update(data: dict) -> bool:
 async def _perform_commands_bitbucket(commands_conf: str, agent: PRAgent, api_url: str, log_context: dict, data: dict):
     apply_repo_settings(api_url)
     # auto commands for PR, and auto feedback is disabled
-    if commands_conf == "pr_commands" and get_settings().config.disable_auto_feedback:
+    if auto_feedback_disabled():
         get_logger().info(f"Auto feedback is disabled, skipping auto commands for PR {api_url=}")
         return
     if commands_conf == "push_commands":
-        if not get_settings().get("bitbucket_app.handle_push_trigger"):
+        if not _as_bool_setting(get_settings().get("bitbucket_app.handle_push_trigger")):
             get_logger().info(
                 "Bitbucket push trigger handling disabled via config; skipping push commands")
             return
@@ -225,7 +236,7 @@ async def _perform_commands_bitbucket(commands_conf: str, agent: PRAgent, api_ur
     commands = (
         get_pr_commands("bitbucket_app")
         if commands_conf == "pr_commands"
-        else get_settings().get(f"bitbucket_app.{commands_conf}", {})
+        else dedupe_review_commands(normalize_setting_list(get_settings().get(f"bitbucket_app.{commands_conf}", {})))
     )
     if not commands:
         get_logger().info(f"No {commands_conf} configured, skipping auto commands")
@@ -248,6 +259,12 @@ async def _perform_commands_bitbucket(commands_conf: str, agent: PRAgent, api_ur
 async def _run_commands_bitbucket(commands, agent: PRAgent, api_url: str, log_context: dict):
     for command in commands:
         try:
+            # Reset diff state between auto commands, like the gitlab/github loops (#4372).
+            if context.exists():
+                provider = context.get("git_provider", {}).get(api_url)
+                reset_diff_cache = getattr(provider, "reset_diff_cache_for_command", None)
+                if callable(reset_diff_cache):
+                    reset_diff_cache()
             new_command = prepare_command(command)
             get_logger().info(f"Performing command: {new_command}")
             with get_logger().contextualize(**log_context):
@@ -304,7 +321,11 @@ def _verify_webhook_jwt(input_jwt: str, request: Request) -> tuple[str, str] | N
         get_logger().error("Bitbucket webhook JWT is missing 'iss' claim")
         return None
     try:
-        secrets = json.loads(get_fork_safe_secret_provider().get_secret(client_key))
+        secret_provider = get_fork_safe_secret_provider()
+        raw_secret = secret_provider.get_secret(_bitbucket_client_secret_name(client_key))
+        if not raw_secret:
+            raw_secret = secret_provider.get_secret(client_key)
+        secrets = json.loads(raw_secret)
         shared_secret = secrets["shared_secret"]
     except Exception as e:
         get_logger().error(f"Failed to look up Bitbucket shared secret: {e}")
@@ -355,10 +376,54 @@ async def handle_github_webhooks(background_tasks: BackgroundTasks, request: Req
             if is_bot_user(data):
                 return "OK"
 
-            # Check if the PR should be processed
-            if data.get("event", "") == "pullrequest:created":
-                if not should_process_pr_logic(data):
+            # Read trusted external host settings before applying a hard PR exclusion.
+            # Normal events keep the original no-clone fast path.
+            early_host_settings = False
+            if data.get("event", "") in ("pullrequest:created", "pullrequest:updated"):
+                extra_source = get_settings().get("CONFIG.EXTRA_CONFIG_URL")
+                if extra_source is not None and extra_source is not False and not isinstance(extra_source, str):
+                    get_logger().warning("Request ignored: invalid Host settings source")
                     return "OK"
+                if isinstance(extra_source, str) and extra_source.strip():
+                    installed_app_key = get_settings().get("BITBUCKET.APP_KEY")
+                    context["settings"] = copy.deepcopy(global_settings)
+                    await load_host_settings_for_webhook()
+                    # The OAuth issuer must remain the installed Connect app key,
+                    # when set, not a different value from external host config.
+                    if installed_app_key:
+                        get_settings().set("BITBUCKET.APP_KEY", installed_app_key)
+                    early_host_settings = True
+                    if host_settings_unavailable():
+                        # Fail closed: without the host layer its exclusions would not apply.
+                        get_logger().warning("Request ignored: host settings could not be loaded")
+                        return "OK"
+                prefilter_allowed = (
+                    shared_should_process_pr_logic(data, provider="bitbucket_app", check_include_labels=False)
+                    if get_include_pr_labels() else should_process_pr_logic(data)
+                )
+                if prefilter_allowed and get_settings().get("CONFIG.IGNORE_PR_AUTHORS"):
+                    pr_data = data.get("data") if isinstance(data.get("data"), dict) else {}
+                    pullrequest = pr_data.get("pullrequest")
+                    author = pullrequest.get("author") if isinstance(pullrequest, dict) else None
+                    if isinstance(author, dict):
+                        preferred = author.get("username") or author.get("display_name") or author.get("nickname")
+                        provider_author = author.get("nickname") or author.get("display_name")
+                        if provider_author and provider_author != preferred:
+                            # Also enforce BitbucketProvider's nickname-or-display-name identity.
+                            prefilter_allowed = shared_should_process_pr_logic(
+                                data, provider="bitbucket_app", sender=provider_author, check_include_labels=False
+                            )
+                if not prefilter_allowed:
+                    return "OK"
+
+            event = data["event"]
+            if event not in ("pullrequest:created", "pullrequest:updated", "pullrequest:comment_created"):
+                return
+            if event == "pullrequest:comment_created":
+                comment_body = data["data"]["comment"]["content"]["raw"]
+                if not is_command_comment(comment_body):
+                    get_logger().info("Ignoring comment not starting with /")
+                    return
 
             # Get the username of the sender
             log_context["sender"] = _get_username(data)
@@ -367,8 +432,8 @@ async def handle_github_webhooks(background_tasks: BackgroundTasks, request: Req
             log_context["sender_id"] = sender_id
             bearer_token = await get_bearer_token(shared_secret, client_key)
             context['bitbucket_bearer_token'] = bearer_token
-            context["settings"] = copy.deepcopy(global_settings)
-            event = data["event"]
+            if not early_host_settings:
+                context["settings"] = copy.deepcopy(global_settings)
             agent = PRAgent()
             if event == "pullrequest:created":
                 pr_url = data["data"]["pullrequest"]["links"]["html"]["href"]
@@ -392,10 +457,6 @@ async def handle_github_webhooks(background_tasks: BackgroundTasks, request: Req
                 pr_url = data["data"]["pullrequest"]["links"]["html"]["href"]
                 log_context["api_url"] = pr_url
                 log_context["event"] = "comment"
-                comment_body = data["data"]["comment"]["content"]["raw"]
-                if not is_command_comment(comment_body):
-                    get_logger().info("Ignoring comment not starting with /")
-                    return
                 with get_logger().contextualize(**log_context):
                     if get_identity_provider().verify_eligibility("bitbucket",
                                                                      sender_id, pr_url) is not Eligibility.NOT_ELIGIBLE:
@@ -445,11 +506,15 @@ async def handle_installed_webhooks(request: Request, response: Response):
         get_logger().error("Failed to register user: secret provider not configured")
         return JSONResponse({"error": "Unable to register user"}, status_code=500)
 
+    secret_name = _bitbucket_client_secret_name(client_key)
+
     # For a clientKey that already has an entry (re-installation), require a JWT
     # signed with the currently stored secret (Atlassian's documented reinstall pattern).
     if hasattr(secret_provider, "get_secret"):
         try:
-            raw_secret = secret_provider.get_secret(client_key)
+            raw_secret = secret_provider.get_secret(secret_name)
+            if not raw_secret:
+                raw_secret = secret_provider.get_secret(client_key)
         except Exception as e:
             get_logger().error(f"Failed to check existing secret for clientKey: {type(e).__name__}")
             return JSONResponse({"error": "Unable to verify existing installation"}, status_code=500)
@@ -487,7 +552,7 @@ async def handle_installed_webhooks(request: Request, response: Response):
         "username": username
     }
     try:
-        secret_provider.store_secret(client_key, json.dumps(secrets))
+        secret_provider.store_secret(secret_name, json.dumps(secrets))
     except Exception as e:
         get_logger().error(f"Failed to register user: secret provider failure ({type(e).__name__})")
         return JSONResponse({"error": "Unable to register user"}, status_code=500)

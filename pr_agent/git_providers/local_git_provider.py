@@ -1,17 +1,28 @@
-from collections import Counter
+import os
+import stat
+from collections import deque
 from pathlib import Path
-from typing import List, Optional
 
-from git import Repo
+from git import IndexObject, Repo, Submodule
 
 from pr_agent.agent.request_policy import policy_metadata
 from pr_agent.algo.comment_identity import format_pr_code_suggestions_header
-from pr_agent.algo.language_handler import build_language_file_matcher
-from pr_agent.algo.run_output import show_run_details
+from pr_agent.algo.file_filter import filter_ignored_with_status
+from pr_agent.algo.git_patch_processing import count_patch_lines
+from pr_agent.algo.language_handler import partition_files_by_language_filter
+from pr_agent.algo.review_json_output import same_output_file
+from pr_agent.algo.run_output import append_run_details
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 from pr_agent.config_loader import _find_repository_root, get_settings
 from pr_agent.git_providers.git_provider import GitProvider, cache_languages
 from pr_agent.log import get_logger
+
+
+def read_diff_side(blob: IndexObject | None) -> str:
+    # A gitlink has no file text in the superproject. Its commit ID is already in the patch.
+    if blob is None or blob.mode == Submodule.k_default_mode:
+        return ""
+    return blob.data_stream.read().decode("utf-8")
 
 
 class PullRequestMimic:
@@ -19,7 +30,7 @@ class PullRequestMimic:
     This class mimics the PullRequest class from the PyGithub library for the LocalGitProvider.
     """
 
-    def __init__(self, title: str, diff_files: List[FilePatchInfo]):
+    def __init__(self, title: str, diff_files: list[FilePatchInfo]):
         self.title = title
         self.diff_files = diff_files
 
@@ -30,8 +41,8 @@ class LocalGitProvider(GitProvider):
     It mimics the PR functionality of the GitProvider interface,
     but does not require a hosted git repository.
     Instead of providing a PR url, the user provides a local branch path to generate a diff-patch.
-    It supports the /review, /describe and /improve capabilities; each writes its output to a
-    file (review.md, description.md, improve.md) since there is no hosted PR to comment on.
+    It supports /review (which /improve runs) and /describe; each writes its output to a
+    file (review.md, description.md) since there is no hosted PR to comment on.
     """
 
     def get_request_policy_metadata(self, required_fields: set[str]) -> dict:
@@ -72,10 +83,25 @@ class LocalGitProvider(GitProvider):
             raise KeyError(f'Branch: {self.target_branch_name} does not exist')
 
     def is_supported(self, capability: str) -> bool:
-        if capability in ['get_issue_comments', 'create_inline_comment', 'publish_inline_comments', 'get_labels',
-                          'gfm_markdown']:
+        if capability in [
+            'get_issue_comments',
+            'get_labels',
+            'gfm_markdown',
+            'head_ci_status',
+            'head_staleness',
+            'author_human_check',
+        ]:
             return False
         return True
+
+    def get_pr_identity(self) -> dict:
+        return {
+            "url": "",
+            "provider": "local",
+            "repo": Path(self.repo_path).name if self.repo_path else "",
+            "number": "",
+            "head_sha": self.repo.head.commit.hexsha if self.repo else "",
+        }
 
     def supports_code_suggestions_artifact(self) -> bool:
         return True
@@ -85,27 +111,18 @@ class LocalGitProvider(GitProvider):
         if cached_diff_files is not None:
             return cached_diff_files
 
-        diffs = self.repo.head.commit.diff(
-            self.repo.merge_base(self.repo.head, self.repo.branches[self.target_branch_name]),
-            create_patch=True,
-            R=True
-        )
+        head = self.repo.head.commit
+        merge_bases = self.repo.merge_base(head, self.repo.branches[self.target_branch_name])
+        if not merge_bases:
+            raise ValueError(
+                f"No merge base found between HEAD and {self.target_branch_name!r}. "
+                "If this is a shallow checkout, fetch more history."
+            )
+        diffs = head.diff(merge_bases[0], create_patch=True, R=True)
         diff_files = []
         for diff_item in diffs:
             filename = diff_item.b_path or diff_item.a_path
-            try:
-                if diff_item.a_blob is not None:
-                    original_file_content_str = diff_item.a_blob.data_stream.read().decode("utf-8")
-                else:
-                    original_file_content_str = ""  # empty file
-                if diff_item.b_blob is not None:
-                    new_file_content_str = diff_item.b_blob.data_stream.read().decode("utf-8")
-                else:
-                    new_file_content_str = ""  # empty file
-                patch = diff_item.diff.decode("utf-8")
-            except UnicodeDecodeError as e:
-                get_logger().warning(f"Skipping non-UTF-8 file in local diff: {filename!r} ({e})")
-                continue
+            old_filename = None if diff_item.a_path == diff_item.b_path else diff_item.a_path
             edit_type = EDIT_TYPE.MODIFIED
             if diff_item.new_file:
                 edit_type = EDIT_TYPE.ADDED
@@ -113,44 +130,130 @@ class LocalGitProvider(GitProvider):
                 edit_type = EDIT_TYPE.DELETED
             elif diff_item.renamed_file:
                 edit_type = EDIT_TYPE.RENAMED
+            try:
+                original_file_content_str = read_diff_side(diff_item.a_blob)
+                new_file_content_str = read_diff_side(diff_item.b_blob)
+                patch = diff_item.diff.decode("utf-8")
+            except UnicodeDecodeError as e:
+                # Keep the file in the inventory: the shared diff renderer shows a manual-review
+                # notice for it. Dropping it would make the review look complete without it.
+                get_logger().warning(f"Could not decode non-UTF-8 file in local diff: {filename!r} ({e})")
+                diff_files.append(FilePatchInfo(
+                    base_file="",
+                    head_file="",
+                    patch="",
+                    filename=filename,
+                    edit_type=edit_type,
+                    old_filename=old_filename,
+                    content_fetch_failed=True,
+                ))
+                continue
+            num_plus_lines, num_minus_lines = count_patch_lines(patch)
             diff_files.append(
                 FilePatchInfo(original_file_content_str,
                               new_file_content_str,
                               patch,
                               filename,
+                              num_plus_lines=num_plus_lines,
+                              num_minus_lines=num_minus_lines,
                               edit_type=edit_type,
-                              old_filename=None if diff_item.a_path == diff_item.b_path else diff_item.a_path
+                              old_filename=old_filename
                               )
             )
-        self.diff_files = diff_files
-        return diff_files
+        self.diff_files, ignore_complete = filter_ignored_with_status(diff_files, platform="local")
+        self.filtered_diff_file_names = (
+            partition_files_by_language_filter(self.diff_files)[1] if ignore_complete else []
+        )
+        return self.diff_files
 
-    def get_files(self) -> List[str]:
+    def get_files(self) -> list[str]:
         """
         Returns a list of files with changes in the diff.
         """
-        diff_index = self.repo.head.commit.diff(
-            self.repo.merge_base(self.repo.head, self.repo.branches[self.target_branch_name]),
-            R=True
-        )
-        # Use the current path for renames and modifications; deleted files
-        # have no new-side path and therefore fall back to their old path.
-        diff_files = [item.b_path or item.a_path for item in diff_index]
-        return diff_files
+        return [file.filename for file in self.get_diff_files()]
 
     def publish_description(self, pr_title: str, pr_body: str):
-        with open(self.description_path, "w", encoding="utf-8") as file:
-            title = self.get_pr_title() if pr_title is None else pr_title
-            file.write(title + '\n' + pr_body)
+        title = self.get_pr_title() if pr_title is None else pr_title
+        self._write_output(self.description_path, f"{title}\n{pr_body}")
+
+    def validate_description_json_path(self, path: str) -> None:
+        if same_output_file(self.description_path, path):
+            raise ValueError("--json-output and local.description_path must use different files")
+
+    def publish_description_comment(self, body: str, *, persistent: bool) -> None:
+        self._write_output(self.description_path, body)
+
+    def _resolve_output_directory(self, directory: Path) -> Path:
+        current = Path(directory.anchor)
+        parts = deque(directory.parts[1:])
+        links_remaining = 40
+
+        while parts:
+            part = parts.popleft()
+            if part == "..":
+                current = current.parent
+                continue
+
+            candidate = current / part
+            if not (candidate.is_symlink() or candidate.is_junction()):
+                if not candidate.is_dir():
+                    raise ValueError(f"Local Git output directory does not exist or is not a directory: {candidate}")
+                current = candidate
+                continue
+
+            inside_checkout = current.is_relative_to(self.repo_path)
+            if not inside_checkout:
+                inside_checkout = any(folder.samefile(self.repo_path) for folder in (current, *current.parents))
+            if inside_checkout:
+                raise ValueError(f"Local Git output path must not use a linked directory in the checkout: {candidate}")
+            if links_remaining == 0:
+                raise ValueError(f"Too many links in Local Git output directory: {directory}")
+            links_remaining -= 1
+            target = current / candidate.readlink()
+            if not target.is_absolute():
+                raise ValueError(f"Invalid link target in Local Git output directory: {candidate}")
+            current = Path(target.anchor)
+            parts.extendleft(reversed(target.parts[1:]))
+
+        return current
+
+    def _write_output(self, path: str | Path, body: str) -> None:
+        destination = Path(path).absolute()
+        destination = self._resolve_output_directory(destination.parent) / destination.name
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            previous = destination.lstat()
+        except FileNotFoundError:
+            previous = None
+            flags |= os.O_CREAT | os.O_EXCL
+        if previous is not None and (not stat.S_ISREG(previous.st_mode) or previous.st_nlink > 1):
+            raise ValueError(f"Local Git output path must be a regular file with a single link: {path}")
+
+        # Open without truncation. Keep the existing file's access controls and allow mounted output files.
+        with os.fdopen(os.open(destination, flags, 0o600), "w", encoding="utf-8") as output:
+            opened = os.fstat(output.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                raise ValueError(f"Local Git output path must be a regular file with a single link: {path}")
+            if previous is not None and not os.path.samestat(previous, opened):
+                raise ValueError(f"Local Git output path changed before it could be opened: {path}")
+            output.write(body)
+            output.truncate()
 
     def publish_comment(self, pr_comment: str, is_temporary: bool = False):
         # Temporary comments (e.g. "Preparing suggestions...") have no place to live
         # locally and would otherwise clobber the persisted review.md; skip them.
         if is_temporary:
             return
-        with open(self.review_path, "w", encoding="utf-8") as file:
-            # Write the string to the file
-            file.write(pr_comment)
+        self._write_output(self.review_path, pr_comment)
+
+    def publish_command_failure(self, command: str, message: str):
+        # Write the failure to the command's own file so it does not clobber review.md.
+        path = {
+            "describe": self.description_path,
+            "improve": self.improve_path,
+            "add_docs": self.improve_path,
+        }.get(command, self.review_path)
+        self._write_output(path, message)
 
     def supports_comment_publish_confirmation(self) -> bool:
         return False
@@ -172,7 +275,7 @@ class LocalGitProvider(GitProvider):
         Write /improve output to a file (improve.md by default).
 
         There is no hosted PR to attach inline suggestions to, so the suggestions the
-        tool built for inline publishing are rendered as a single markdown document,
+        command built for inline publishing are rendered as a single markdown document,
         mirroring how /review and /describe persist their output locally. Each entry
         carries a rendered 'body' plus its file and line range; format them into a
         readable section per suggestion. Returns True so the caller does not fall back
@@ -192,10 +295,9 @@ class LocalGitProvider(GitProvider):
         pr_body = f"{header}\n\n" + "\n\n".join(sections) if sections \
             else f"{header}\n\n{no_suggestions_message}"
         pr_body += artifact_footer
-        if not sections and get_settings().get("config.output_run_details", False):
-            pr_body += show_run_details(False)
-        with open(self.improve_path, "w", encoding="utf-8") as file:
-            file.write(pr_body)
+        if not sections:
+            pr_body = append_run_details(pr_body, self)
+        self._write_output(self.improve_path, pr_body)
         return True
 
     def publish_labels(self, labels):
@@ -207,7 +309,7 @@ class LocalGitProvider(GitProvider):
     def remove_comment(self, comment):
         pass  # Not applicable to the local git provider, but required by the interface
 
-    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> Optional[int]:
+    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> int | None:
         return None  # Not applicable to the local git provider, but required by the interface
 
     def get_commit_messages(self) -> str:
@@ -223,28 +325,10 @@ class LocalGitProvider(GitProvider):
     def get_languages(self):
         """
         Calculate percentage of languages in repository. Used for hunk prioritisation.
-
-        Keys are language NAMES (e.g. "Python"), not raw extensions: the consumer
-        sort_files_by_main_languages() maps each name back to its extensions, so
-        returning extensions ("py") silently drops every file into the "Other"
-        bucket and defeats the prioritisation this method exists for. Use the
-        shared configured filename matcher so all providers apply the same
-        full-filename, multipart-extension, and case-sensitive rules.
         """
-        lang_map = get_settings().get("language_extension_map_org", {}) or {}
-        get_language = build_language_file_matcher(lang_map)
-
-        # Get all files in repository
-        filepaths = [Path(item.path) for item in self.repo.tree().traverse() if item.type == 'blob']
-        # Identify language by filename (mapped to its language name) and count
-        lang_count = Counter()
-        for filepath in filepaths:
-            language = get_language(filepath.name)
-            if language:
-                lang_count[language] += 1
-        # Convert counts to percentages
-        total = sum(lang_count.values()) or 1
-        return {lang: count / total * 100 for lang, count in lang_count.items()}
+        return self._language_percentages(
+            Path(item.path).name for item in self.repo.tree().traverse() if item.type == 'blob'
+        )
 
     def get_pr_branch(self):
         return self.head_branch_name
@@ -264,7 +348,7 @@ class LocalGitProvider(GitProvider):
             return ""
         return blob.data_stream.read().decode("utf-8", errors="replace")
 
-    def get_repo_context_ref(self, from_default_branch: bool = False) -> Optional[str]:
+    def get_repo_context_ref(self, from_default_branch: bool = False) -> str | None:
         return self.repo.commit(self.target_branch_name).hexsha
 
     def get_user_id(self):

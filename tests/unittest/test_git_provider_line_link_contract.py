@@ -87,12 +87,14 @@ def _gitea_provider() -> GiteaProvider:
 def _bitbucket_provider() -> BitbucketProvider:
     provider = BitbucketProvider.__new__(BitbucketProvider)
     provider.pr_url = "https://bitbucket.org/owner/repo/pull-requests/7"
+    provider.workspace_slug, provider.repo_slug, provider.pr_num = "owner", "repo", 7
     return provider
 
 
 def _bitbucket_server_provider() -> BitbucketServerProvider:
     provider = BitbucketServerProvider.__new__(BitbucketServerProvider)
     provider.pr_url = "https://bitbucket.example/projects/OWNER/repos/repo/pull-requests/7"
+    provider.pr_num = 7
     return provider
 
 

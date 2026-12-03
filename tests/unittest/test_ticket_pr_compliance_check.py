@@ -3,8 +3,8 @@ import asyncio
 import pytest
 from jinja2 import Environment, StrictUndefined
 
+from pr_agent.commands import ticket_pr_compliance_check
 from pr_agent.config_loader import get_settings
-from pr_agent.tools import ticket_pr_compliance_check
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 

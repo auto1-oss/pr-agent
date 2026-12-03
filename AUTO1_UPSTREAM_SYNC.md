@@ -1,4 +1,8 @@
-# OPS-25323 upstream sync — 2026-10-08
+# OPS-25323 upstream sync — 2026-12-03
+
+The fork integrates upstream main `e34269a5` into AUTO1 main `568fd3ef`. Across 883 incoming commits, upstream unified review and inline suggestions, reorganized commands, and updated coverage reporting, ticket integrations and provider handling. The settings overlay schedules `/describe` and one `/review`. Manual `/improve` runs the review command. The primary model is GPT-6.2 Sol with high reasoning effort. Claude Sonnet 5.5 is the fallback. Removing standalone suggestion reflection also retired its separate reasoning-model setting.
+
+## Historical sync — 2026-10-08
 
 The fork merges `The-PR-Agent/pr-agent` main at `0fe355ac46d3ed39cb6c35457818c4f79f053d01` into `auto1-oss/pr-agent`, based on fork main `139a11a7`. This includes 798 upstream commits since `4a26c38d`, moving the package from 0.41.0 to 0.47.0 plus subsequent main-branch fixes. Both repositories use `OPS-25323-pr-agent-upstream-sync`.
 
