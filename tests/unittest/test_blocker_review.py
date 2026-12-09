@@ -751,6 +751,10 @@ class TestEvidence:
     def test_anything_else_is_missing_without_a_source(self, item):
         assert normalize_evidence(item, SOURCES) == NO_PROOF
 
+    def test_a_change_only_the_build_proves_cites_no_source(self):
+        item = {"status": "CI", "source": "https://ci.example/run/7", "by": "alice", "note": "version bump"}
+        assert normalize_evidence(item, SOURCES) == {**NO_PROOF, "status": "ci", "note": "version bump"}
+
     def test_the_note_is_capped(self):
         note = normalize_evidence({"status": "missing", "note": "x" * 1000}, {})["note"]
         assert note == "x" * MAX_EVIDENCE_NOTE_CHARS
@@ -791,6 +795,14 @@ class TestProof:
         review["changes"][2]["evidence"] = {**NO_PROOF, "note": "source not found"}
         body = render_comment(review, "repo#61", HEAD, {})
         assert "- **C1** Missing\n- **C2** Failed · nightly / run\n- **C3** Missing · source not found\n" in body
+
+    def test_a_change_only_the_build_proves_is_named_and_kept_in_the_block(self):
+        review = _proved_review()
+        review["changes"][1]["evidence"] = {**NO_PROOF, "status": "ci", "note": "version bump"}
+        body = render_comment(review, "repo#61", HEAD, {"key": "ABC-123"})
+        assert "- **C2** Proof from the build · version bump\n" in body
+        assert parse_hidden_block(body)["changes"][1]["evidence"] == {**NO_PROOF, "status": "ci",
+                                                                      "note": "version bump"}
 
     def test_the_gate_reads_every_proof_value_as_a_string(self):
         body = render_comment(_proved_review(), "repo#61", HEAD, {"key": "ABC-123"})

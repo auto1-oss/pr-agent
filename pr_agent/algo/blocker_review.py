@@ -7,7 +7,11 @@ BLOCK_START = "<!-- pr-agent-review"
 BLOCK_MODE = "review-and-blockers"
 BLOCKER_TYPES = ("defect", "criterion_missing", "outside_ticket", "undeclared_dependency", "unsafe_alone")
 RISK_LEVELS = ("low", "mid", "high")
-EVIDENCE_STATUSES = ("proven", "failed", "missing", "outdated")
+# ci: only a build can prove the change, for example a version bump or a build file. The review cannot see
+# the build, so a merge tool reads the result from the build status of the head commit.
+EVIDENCE_STATUSES = ("proven", "failed", "missing", "outdated", "ci")
+# How the Proof section names a status where the capitalized status does not read well.
+STATUS_LABELS = {"ci": "Proof from the build"}
 MAX_EVIDENCE_NOTE_CHARS = 300
 _BLOCK_RE = re.compile(r"<!-- pr-agent-review\n(.*?)\n-->", re.DOTALL)
 # Highest ids ever used, kept outside the contract block so a dropped id is never given to a new item.
@@ -55,8 +59,9 @@ def normalize_evidence(item, sources: dict | None) -> dict:
     item = item if isinstance(item, dict) else {}
     status = _choice(item.get("status"), EVIDENCE_STATUSES, "missing")
     note = _text(item.get("note"))[:MAX_EVIDENCE_NOTE_CHARS]
-    if status == "missing":
-        return _evidence("missing", note=note)
+    if status in ("missing", "ci"):
+        # Neither cites a source: ci proof is the build result, which is not in the PR.
+        return _evidence(status, note=note)
     known = (sources or {}).get(source_key(item.get("source")))
     if known:
         return _evidence(status, known["source"], known["by"], known["by_author"], note)
@@ -199,7 +204,7 @@ _LINK_RE = re.compile(r"https?://[^\s()\[\]<>]+")
 
 def _proof_line(change: dict) -> str:
     evidence = change.get("evidence") or _evidence("missing")
-    parts = [f"- **{change['id']}** {evidence['status'].capitalize()}"]
+    parts = [f"- **{change['id']}** {STATUS_LABELS.get(evidence['status'], evidence['status'].capitalize())}"]
     source = evidence["source"]
     if source == "description":
         where = "PR description"
