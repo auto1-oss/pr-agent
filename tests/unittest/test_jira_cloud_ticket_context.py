@@ -330,3 +330,27 @@ class TestJiraCloudFetch:
         assert result.key == "FAKE-1234"
         assert result.ticket is None
         assert result.note == ""
+
+    def test_fetched_long_ticket_keeps_criteria_past_the_cut(self, monkeypatch):
+        monkeypatch.setenv("JIRA_BASE_URL", "https://example.atlassian.net")
+        monkeypatch.setenv("JIRA_API_EMAIL", "user@example.com")
+        monkeypatch.setenv("JIRA_API_TOKEN", "token")
+        filler = "<p>" + "Background text about the change. " * 400 + "</p>"
+        description = (
+            filler
+            + "<h3>Acceptance criteria</h3><ul><li>The job prints the new version</li></ul>"
+            + "<h3>Out of scope</h3><p>The old job</p>"
+        )
+
+        async def fake_fetch_issue_json(session, auth, key):
+            return {"fields": {"summary": "Long ticket"}, "renderedFields": {"description": description}}
+
+        monkeypatch.setattr(jira_cloud, "_fetch_issue_json", fake_fetch_issue_json)
+
+        ticket = asyncio.run(jira_cloud.fetch_jira_ticket_context("FAKE-1234 new feature", "FAKE-1234-new")).ticket
+        assert ticket is not None
+        head, _, tail = ticket["body"].partition("...\n\n")
+        assert len(head) == jira_cloud.MAX_TICKET_CHARACTERS
+        assert "### Acceptance criteria" in tail
+        assert "The job prints the new version" in tail
+        assert "Out of scope" not in tail

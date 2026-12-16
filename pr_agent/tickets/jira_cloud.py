@@ -8,6 +8,8 @@ from urllib.parse import urlparse, urlunparse
 import aiohttp
 import html2text
 
+from pr_agent.tickets.ticket_text import clip_keeping_criteria
+
 
 def _get_logger():
     # Lazy import to avoid circular imports during Dynaconf initialization.
@@ -179,13 +181,6 @@ def _append_note(note: str, extra_note: str) -> str:
     if not extra_note:
         return note
     return f"{note}\n\n{extra_note}"
-
-
-def _clip_text(text: str, limit: int = MAX_TICKET_CHARACTERS) -> str:
-    text = text or ""
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "..."
 
 
 def _adf_to_text(adf: Any) -> str:
@@ -506,7 +501,7 @@ async def fetch_jira_ticket_context(pr_title: str, branch: str) -> JiraTicketFet
 
             fields = issue.get("fields") or {}
             summary = fields.get("summary") if isinstance(fields.get("summary"), str) else ""
-            body = _clip_text(_render_description_to_text(issue))
+            body = clip_keeping_criteria(_render_description_to_text(issue), MAX_TICKET_CHARACTERS)
             labels = _extract_labels(issue)
             sub_issues = _extract_subtasks_as_sub_issues(issue, resolved_auth.site_base_url)
 
