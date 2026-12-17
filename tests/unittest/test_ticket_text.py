@@ -1,9 +1,13 @@
+import time
+
+import html2text
 import pytest
 
 from pr_agent.tickets.ticket_text import clip_keeping_criteria
 
 LIMIT = 200
-NOTE = f"(The ticket is longer than {LIMIT} characters. Its acceptance criteria section follows in full.)"
+NOTE = f"(The ticket is longer than {LIMIT} characters. Its acceptance criteria follow in full.)"
+CUT_NOTE = f"(The ticket is longer than {LIMIT} characters. Its acceptance criteria follow, cut to {LIMIT} characters.)"
 
 
 def _filler(length: int) -> str:
@@ -85,10 +89,14 @@ class TestClipKeepingCriteria:
             "# Acceptance criteria",
             "#### acceptance criterion",
             "## 3. Acceptance criteria",
+            "## 3\\. Acceptance criteria",
+            "3\\. Acceptance criteria:",
+            "**3\\. Acceptance criteria**",
             "## Acceptance Criteria ##",
             "h3. Acceptance criteria",
             "**Acceptance criteria**",
             "**Acceptance criteria:**",
+            "**Acceptance criteria** :",
             "__Definition of Done__",
             "Done when:",
             "Acceptance criteria:",
@@ -121,11 +129,76 @@ class TestClipKeepingCriteria:
 
         assert result.endswith("Acceptance criteria:\n- one\n- two")
 
-    def test_appended_part_is_bounded_by_the_limit(self):
+    def test_appended_part_is_bounded_by_the_limit_and_the_note_says_it_was_cut(self):
         criteria = "## Acceptance criteria\n\n" + "- a very long criterion line\n" * 50
         text = _filler(400) + "\n\n" + criteria
 
         result = clip_keeping_criteria(text, LIMIT)
 
+        assert NOTE not in result
+        appended = result.split(CUT_NOTE + "\n\n", 1)[1]
+        assert appended == criteria.strip()[: LIMIT - 3] + "..."
+        assert len(appended) == LIMIT
+
+    def test_criteria_of_exactly_the_limit_follow_in_full(self):
+        criteria = "## Acceptance criteria\n\n- " + "x" * (LIMIT - 26)
+        text = _filler(400) + "\n\n" + criteria
+
+        result = clip_keeping_criteria(text, LIMIT)
+
+        assert len(criteria) == LIMIT
+        assert result == f"{_plain_cut(text)}\n\n{NOTE}\n\n{criteria}"
+
+    @pytest.mark.parametrize(
+        "item",
+        ["  * the endpoint returns:", "- the endpoint returns:", "  1. the endpoint returns:", "> Note:"],
+    )
+    def test_a_list_item_ending_in_a_colon_stays_in_the_section(self, item):
+        criteria = f"**Acceptance criteria**\n\n{item}\n  * 200 for a known id\n  * 404 for an unknown id"
+        text = _filler(400) + "\n\n" + criteria + "\n\n# Notes\n\n- none"
+
+        result = clip_keeping_criteria(text, LIMIT)
+
+        assert result.endswith(criteria)
+
+    def test_a_sentence_with_bold_words_stays_in_the_section(self):
+        criteria = "**Acceptance criteria**\n\n**Start** the **job**\n\n- it prints the new version"
+        text = _filler(400) + "\n\n" + criteria + "\n\n# Notes\n\n- none"
+
+        result = clip_keeping_criteria(text, LIMIT)
+
+        assert result.endswith(criteria)
+
+    def test_a_label_inside_a_bold_section_stays_in_it(self):
+        criteria = "**Acceptance criteria**\n\nBackend:\n- stores the value\nFrontend:\n- shows the value"
+        text = _filler(400) + "\n\n" + criteria + "\n\n**Rollout**\n\n- canary first"
+
+        result = clip_keeping_criteria(text, LIMIT)
+
+        assert result.endswith(criteria)
+
+    def test_a_numbered_heading_rendered_by_html2text_is_found(self):
+        html = (
+            f"<p>{_filler(400)}</p><h2>3. Acceptance criteria</h2>"
+            "<ul><li>the endpoint returns:</li><li>200 for a known id</li></ul>"
+            "<h2>4. Rollout</h2><p>canary first</p>"
+        )
+        text = html2text.html2text(html).strip()
+
+        result = clip_keeping_criteria(text, LIMIT)
+
+        assert "## 3\\. Acceptance criteria" in text
         appended = result.split(NOTE + "\n\n", 1)[1]
-        assert appended == criteria.strip()[:LIMIT] + "..."
+        assert appended.startswith("## 3\\. Acceptance criteria")
+        assert "200 for a known id" in appended
+        assert "Rollout" not in appended
+
+    def test_parsing_stays_linear_on_whitespace_heavy_lines(self):
+        gap = " " * 100_000
+        lines = [f"# a{gap}b", f"h2. a{gap}b", f"**a{gap}b**", f"**a{gap}", f"a{gap}b:", f"1. a{gap}b:"]
+        text = "## Acceptance criteria\n\n" + "\n".join(lines)
+
+        started = time.perf_counter()
+        clip_keeping_criteria(text, LIMIT)
+
+        assert time.perf_counter() - started < 1.0
