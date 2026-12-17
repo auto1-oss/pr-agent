@@ -20,10 +20,9 @@ _WIKI_HEADING_RE = re.compile(r"h([1-6])\.\s")
 _BULLET_RE = re.compile(r"[-*+•]\s|[>|]")
 _NUMBERED_RE = re.compile(r"\d{1,9}\\?[.)]\s")
 
-# A line that is one bold span ranks below every real heading and a short "Label:" line below that, so a
-# "Label:" line inside a bold criteria section stays part of it.
-_BOLD_LEVEL = 7
-_LABEL_LEVEL = 8
+# A line that is one bold span and a short "Label:" line both rank below every markdown and wiki heading, so
+# each ends the other's section: a "Rollout:" line after a bold criteria heading starts a section of its own.
+_LINE_HEADING_LEVEL = 7
 _MAX_LABEL_LENGTH = 60
 
 
@@ -69,14 +68,14 @@ def _heading(line: str) -> tuple[int, str] | None:
         return None
     title = _bold_title(stripped)
     if title:
-        return _BOLD_LEVEL, title
+        return _LINE_HEADING_LEVEL, title
     title = _label_title(stripped)
     if not title:
         return None
     # A numbered line can start a criteria section ("3. Acceptance criteria:") but is otherwise a list item.
     if _NUMBERED_RE.match(stripped) and not _is_criteria_title(title):
         return None
-    return _LABEL_LEVEL, title
+    return _LINE_HEADING_LEVEL, title
 
 
 def _is_criteria_title(title: str) -> bool:
@@ -93,13 +92,15 @@ def _criteria_sections(text: str) -> list[tuple[int, int]]:
             headings.append((offset, parsed[0], parsed[1]))
         offset += len(line)
     sections: list[tuple[int, int]] = []
+    # Kept sections never overlap, so the inner scans cover disjoint runs of headings and the loop stays linear.
     for index, (start, level, title) in enumerate(headings):
         if not _is_criteria_title(title):
             continue
         if sections and start < sections[-1][1]:
             continue
         end = len(text)
-        for next_start, next_level, _ in headings[index + 1 :]:
+        for next_index in range(index + 1, len(headings)):
+            next_start, next_level, _ = headings[next_index]
             if next_level <= level:
                 end = next_start
                 break

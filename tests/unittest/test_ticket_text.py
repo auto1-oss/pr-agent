@@ -169,13 +169,17 @@ class TestClipKeepingCriteria:
 
         assert result.endswith(criteria)
 
-    def test_a_label_inside_a_bold_section_stays_in_it(self):
-        criteria = "**Acceptance criteria**\n\nBackend:\n- stores the value\nFrontend:\n- shows the value"
-        text = _filler(400) + "\n\n" + criteria + "\n\n**Rollout**\n\n- canary first"
+    @pytest.mark.parametrize("done_heading", ["Definition of done:", "**Definition of done**"])
+    def test_a_label_ends_a_bold_section_so_a_later_section_is_not_pushed_out(self, done_heading):
+        criteria = "**Acceptance criteria**\n\n- the first requirement"
+        rollout = "Rollout:\n\n" + "- a long rollout note that is not a requirement\n" * 20
+        done = f"{done_heading}\n\n- the final requirement"
+        text = _filler(400) + "\n\n" + criteria + "\n\n" + rollout + "\n" + done
 
         result = clip_keeping_criteria(text, LIMIT)
 
-        assert result.endswith(criteria)
+        assert len(rollout) > LIMIT
+        assert result == f"{_plain_cut(text)}\n\n{NOTE}\n\n{criteria}\n\n{done}"
 
     def test_a_numbered_heading_rendered_by_html2text_is_found(self):
         html = (
@@ -192,6 +196,14 @@ class TestClipKeepingCriteria:
         assert appended.startswith("## 3\\. Acceptance criteria")
         assert "200 for a known id" in appended
         assert "Rollout" not in appended
+
+    def test_section_search_stays_linear_with_many_criteria_sections(self):
+        text = _filler(400) + "\n\n" + "Done when:\n- x\n" * 40_000
+
+        started = time.perf_counter()
+        clip_keeping_criteria(text, LIMIT)
+
+        assert time.perf_counter() - started < 1.0
 
     def test_parsing_stays_linear_on_whitespace_heavy_lines(self):
         gap = " " * 100_000
