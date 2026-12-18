@@ -9,9 +9,11 @@ BLOCKER_TYPES = ("defect", "criterion_missing", "outside_ticket", "undeclared_de
 RISK_LEVELS = ("low", "mid", "high")
 # ci: only a build can prove the change, for example a version bump or a build file. The review cannot see
 # the build, so a merge tool reads the result from the build status of the head commit.
-EVIDENCE_STATUSES = ("proven", "failed", "missing", "outdated", "ci")
+# after_merge: the change takes effect only in production, for example a production-only config value, so no
+# test environment can show it. It is checked after the production deploy.
+EVIDENCE_STATUSES = ("proven", "failed", "missing", "outdated", "ci", "after_merge")
 # How the Proof section names a status where the capitalized status does not read well.
-STATUS_LABELS = {"ci": "Proof from the build"}
+STATUS_LABELS = {"ci": "Proof from the build", "after_merge": "Checked after the prod deploy"}
 MAX_EVIDENCE_NOTE_CHARS = 300
 _BLOCK_RE = re.compile(r"<!-- pr-agent-review\n(.*?)\n-->", re.DOTALL)
 # Highest ids ever used, kept outside the contract block so a dropped id is never given to a new item.
@@ -59,8 +61,9 @@ def normalize_evidence(item, sources: dict | None) -> dict:
     item = item if isinstance(item, dict) else {}
     status = _choice(item.get("status"), EVIDENCE_STATUSES, "missing")
     note = _text(item.get("note"))[:MAX_EVIDENCE_NOTE_CHARS]
-    if status in ("missing", "ci"):
-        # Neither cites a source: ci proof is the build result, which is not in the PR.
+    if status in ("missing", "ci", "after_merge"):
+        # None cites a source: ci proof is the build result and an after_merge check happens after the deploy,
+        # neither is in the PR.
         return _evidence(status, note=note)
     known = (sources or {}).get(source_key(item.get("source")))
     if known:

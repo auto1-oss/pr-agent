@@ -419,7 +419,7 @@ Where the mode is on:
 #### Proof per change
 
 The Proof section has one line per change: whether the PR shows that the change works and where. The status is one of
-`proven`, `failed`, `outdated`, `missing` or `ci`:
+`proven`, `failed`, `outdated`, `missing`, `ci` or `after_merge`:
 
 - `proven`: the PR description or a comment shows a result for this change, for example a test run or a QA check.
 - `failed`: a result for this change failed. The line links to it.
@@ -428,6 +428,9 @@ The Proof section has one line per change: whether the PR shows that the change 
 - `ci`: only a build can prove this change, for example a version bump or a build file. The review cannot see the
   build, so the line reads "Proof from the build" and cites no source. A merge tool reads the result from the build
   status of the head commit. When the model uses `ci` is up to the prompt.
+- `after_merge`: the change takes effect only in production, for example a production-only config value, so no test
+  environment can show it. The line reads "Checked after the prod deploy" with the note on what to check, and cites no
+  source. When the model uses `after_merge` is up to the prompt.
 
 The model sees the PR description with the time a person last wrote it, the comments people wrote (with their link,
 author, dates and file position) and the commits with their dates and files. The description time is the newest edit by
@@ -469,7 +472,7 @@ changes:
   - id: C1
     text: <short line>
     evidence:
-      status: proven | failed | outdated | missing | ci
+      status: proven | failed | outdated | missing | ci | after_merge
       source: description | <comment link> | <link to a failed result> | ''
       by: <login or ''>
       by_author: yes | no | ''
